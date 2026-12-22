@@ -1,4 +1,4 @@
-# duckagent
+# duckdb_ai_enrich
 
 🚧 WORK IN PROGRESS 🚧
 
@@ -34,18 +34,18 @@ This builds all of DuckDB and llama.cpp from source via CMake `FetchContent` —
 The build produces:
 ```
 ./build/release/duckdb
-./build/release/extension/duckagent/duckagent.duckdb_extension
+./build/release/extension/ai_enrich/ai_enrich.duckdb_extension
 ```
 
 ### 3. Run
 
 ```sh
-export DUCKAGENT_MODEL_PATH=/path/to/your-model.gguf
+export AI_ENRICH_MODEL_PATH=/path/to/your-model.gguf
 ./build/release/duckdb -unsigned
 ```
 
 ```sql
-LOAD 'build/release/extension/duckagent/duckagent.duckdb_extension';
+LOAD ai_enrich;
 
 SELECT ai_enrich(
     'Northwind Roasters is a coffee company based in Portland, Oregon.',
@@ -53,7 +53,7 @@ SELECT ai_enrich(
 );
 ```
 
-`DUCKAGENT_MODEL_PATH` is a temporary placeholder for model configuration until it's wired up as a proper DuckDB `SET` setting — see [Roadmap](#roadmap). The model is loaded lazily, once per process, the first time `ai_enrich` is called.
+`AI_ENRICH_MODEL_PATH` is a temporary placeholder for model configuration until it's wired up as a proper DuckDB `SET` setting — see [Roadmap](#roadmap). The model is loaded lazily, once per process, the first time `ai_enrich` is called.
 
 ## `ai_enrich` reference
 
@@ -107,8 +107,8 @@ This is v1, scoped deliberately narrow:
 - **Simple schema only** — `schema` must be a flat JSON array of field names; every field comes back as `VARCHAR`. No typed/nested/enum schema (Databricks' "advanced schema" form) yet.
 - **No grounding** — the model reasons only from `content` and its own training knowledge. No `knowledge_sources` (web search, vector index lookup) yet.
 - **No `options` parameter** — no way to pass custom `instructions` or toggle rationale output yet.
-- **`DUCKAGENT_MODEL_PATH` is an env var**, not a proper extension setting.
-- **Single model path is process-wide** — the first model loaded via `DUCKAGENT_MODEL_PATH` is shared for the life of the process; there's no per-query model override.
+- **`AI_ENRICH_MODEL_PATH` is an env var**, not a proper extension setting.
+- **Single model path is process-wide** — the first model loaded via `AI_ENRICH_MODEL_PATH` is shared for the life of the process; there's no per-query model override.
 - **Small local models can be confidently wrong** — no fact-checking or grounding exists yet to catch this class of error.
 
 ## Roadmap
@@ -118,7 +118,7 @@ Roughly in priority order:
 - [ ] Per-context thread-count tuning, so DuckDB-level row parallelism scales cleanly instead of each model context competing for the whole machine
 - [ ] `options` parameter (`instructions`, `enableRationale`)
 - [ ] Typed/nested/enum schema (the "advanced schema" form)
-- [ ] `DUCKAGENT_MODEL_PATH` → a real `SET duckagent_model_path` extension setting
+- [ ] `AI_ENRICH_MODEL_PATH` → a real `SET ai_enrich_model_path` extension setting
 - [ ] `knowledge_sources` (grounding via web search / local vector index)
 - [ ] Pin the `agent.cpp` `FetchContent` dependency to a specific commit for reproducible builds (currently tracks `main`)
 

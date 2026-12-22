@@ -1,9 +1,9 @@
-# name: test/sql/duckagent.test
-# description: test duckagent extension
+# name: test/sql/ai_enrich.test
+# description: test ai_enrich extension
 # group: [sql]
 
 # Require ensures this file runs with the extension loaded.
-require duckagent
+require ai_enrich
 
 # The scalar function must bind without loading a model or running inference.
 statement ok

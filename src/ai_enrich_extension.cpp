@@ -1,6 +1,6 @@
 #define DUCKDB_EXTENSION_MAIN
 
-#include "duckagent_extension.hpp"
+#include "ai_enrich_extension.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -114,7 +114,7 @@ static void SilentGgmlLogCallback(ggml_log_level /*level*/, const char * /*text*
 }
 
 // Share immutable weights across calls; each worker owns its model context.
-// TODO: replace DUCKAGENT_MODEL_PATH with an extension setting.
+// TODO: replace AI_ENRICH_MODEL_PATH with an extension setting.
 static std::shared_ptr<agent_cpp::ModelWeights> GetSharedModelWeights() {
 	static std::mutex weights_mutex;
 	static std::shared_ptr<agent_cpp::ModelWeights> weights;
@@ -126,10 +126,10 @@ static std::shared_ptr<agent_cpp::ModelWeights> GetSharedModelWeights() {
 
 	llama_log_set(SilentGgmlLogCallback, nullptr);
 
-	const char *model_path_env = std::getenv("DUCKAGENT_MODEL_PATH");
+	const char *model_path_env = std::getenv("AI_ENRICH_MODEL_PATH");
 	if (!model_path_env || string(model_path_env).empty()) {
 		throw InvalidInputException(
-		    "ai_enrich: no local model configured. Set the DUCKAGENT_MODEL_PATH environment variable to "
+		    "ai_enrich: no local model configured. Set the AI_ENRICH_MODEL_PATH environment variable to "
 		    "a local GGUF model file before calling ai_enrich. (TODO: replace with a proper DuckDB "
 		    "extension setting.)");
 	}
@@ -428,16 +428,16 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(ai_enrich_fun);
 }
 
-void DuckagentExtension::Load(ExtensionLoader &loader) {
+void AIEnrichExtension::Load(ExtensionLoader &loader) {
 	LoadInternal(loader);
 }
-std::string DuckagentExtension::Name() {
-	return "duckagent";
+std::string AIEnrichExtension::Name() {
+	return "ai_enrich";
 }
 
-std::string DuckagentExtension::Version() const {
-#ifdef EXT_VERSION_DUCKAGENT
-	return EXT_VERSION_DUCKAGENT;
+std::string AIEnrichExtension::Version() const {
+#ifdef EXT_VERSION_AI_ENRICH
+	return EXT_VERSION_AI_ENRICH;
 #else
 	return "";
 #endif
@@ -447,7 +447,7 @@ std::string DuckagentExtension::Version() const {
 
 extern "C" {
 
-DUCKDB_CPP_EXTENSION_ENTRY(duckagent, loader) {
+DUCKDB_CPP_EXTENSION_ENTRY(ai_enrich, loader) {
 	duckdb::LoadInternal(loader);
 }
 }
