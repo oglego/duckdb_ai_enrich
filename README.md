@@ -7,10 +7,14 @@ A DuckDB extension that brings local, LLM-powered per-row data enrichment to SQL
 It implements `ai_enrich`, a scalar function in the spirit of Databricks' [`ai_enrich`](https://docs.databricks.com/) — given a row of content and a schema of fields to fill in, it runs a local model to generate those fields, grammar-constrained to valid structured output.
 
 ```sql
-SELECT ai_enrich(
-    'Northwind Roasters is a coffee company based in Portland, Oregon.',
-    '["industry","headquarters_city"]'
-);
+memory D LOAD ai_enrich;
+memory D SELECT ai_enrich('Northwind Roasters is a coffee company based in Portland, Oregon.', '["industry","headquarters_city"]');
+┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ ai_enrich('Northwind Roasters is a coffee company based in Portland, Oregon.', '["industry","headquarters_city"]') │
+│                                struct(industry varchar, headquarters_city varchar)                                 │
+├────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ {'industry': Coffee/Food & Beverage, 'headquarters_city': Portland}                                                │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Status
