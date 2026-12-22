@@ -7,7 +7,6 @@
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
-#include "duckdb/main/connection.hpp"
 #include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
 #include "yyjson.hpp"
 
@@ -66,7 +65,11 @@ static vector<string> ParseSimpleSchemaFields(const string &schema_json) {
 		if (!yyjson_is_str(value) || yyjson_get_len(value) == 0) {
 			throw InvalidInputException("ai_enrich: schema fields must be non-empty strings");
 		}
-		fields.emplace_back(yyjson_get_str(value), yyjson_get_len(value));
+		string field(yyjson_get_str(value), yyjson_get_len(value));
+		if (std::any_of(field.begin(), field.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
+			throw InvalidInputException("ai_enrich: schema fields cannot contain control characters");
+		}
+		fields.push_back(std::move(field));
 	}
 
 	return fields;
@@ -290,6 +293,16 @@ static void NormalizeFields(vector<string> &fields) {
 // Retry rejected values with sampling enabled to escape greedy failures.
 static constexpr float kEnrichRetryTemperature = 0.7F;
 
+static agent_cpp::ModelConfig BuildEnrichModelConfig(const string &grammar, idx_t threads, float temperature) {
+	agent_cpp::ModelConfig config;
+	config.grammar = grammar;
+	config.grammar_root = "root";
+	config.temp = temperature;
+	config.n_threads = static_cast<int>(threads);
+	config.n_threads_batch = static_cast<int>(threads);
+	return config;
+}
+
 struct AIEnrichLocalState : public FunctionLocalState {
 	std::shared_ptr<agent_cpp::Agent> agent;
 	std::shared_ptr<agent_cpp::Agent> retry_agent;
@@ -310,19 +323,8 @@ static unique_ptr<FunctionLocalState> AIEnrichInitLocalState(ExpressionState &st
 	auto hw_threads = std::max<unsigned>(1U, std::thread::hardware_concurrency());
 	auto threads_per_context = std::max<idx_t>(1, hw_threads / num_duckdb_threads);
 
-	agent_cpp::ModelConfig primary_config;
-	primary_config.grammar = grammar;
-	primary_config.grammar_root = "root";
-	primary_config.temp = 0.0F; // deterministic: field extraction, not creative writing
-	primary_config.n_threads = static_cast<int>(threads_per_context);
-	primary_config.n_threads_batch = static_cast<int>(threads_per_context);
-
-	agent_cpp::ModelConfig retry_config;
-	retry_config.grammar = grammar;
-	retry_config.grammar_root = "root";
-	retry_config.temp = kEnrichRetryTemperature;
-	retry_config.n_threads = static_cast<int>(threads_per_context);
-	retry_config.n_threads_batch = static_cast<int>(threads_per_context);
+	auto primary_config = BuildEnrichModelConfig(grammar, threads_per_context, 0.0F);
+	auto retry_config = BuildEnrichModelConfig(grammar, threads_per_context, kEnrichRetryTemperature);
 
 	std::shared_ptr<agent_cpp::Model> model;
 	std::shared_ptr<agent_cpp::Model> retry_model;
@@ -424,27 +426,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                             AIEnrichInitLocalState);
 	ai_enrich_fun.null_handling = FunctionNullHandling::SPECIAL_HANDLING;
 	loader.RegisterFunction(ai_enrich_fun);
-
-	//===----------------------------------------------------------------===//
-	// ai_enrich_distinct: enrich one representative row per distinct key.
-	//===----------------------------------------------------------------===//
-	// `content_expr` may reference any source column. Join the compact result
-	// back to the source through ai_enrich_distinct_key.
-	static const char *kEnrichDistinctMacroSql = R"SQL(
-CREATE OR REPLACE MACRO ai_enrich_distinct(source, key_column, content_expr, schema) AS TABLE
-SELECT key_column AS ai_enrich_distinct_key,
-       ai_enrich(content_expr, schema) AS enrichment
-FROM (
-    SELECT DISTINCT ON (key_column) *
-    FROM query_table(source::VARCHAR)
-) AS ai_enrich_distinct_rows;
-)SQL";
-
-	Connection conn(loader.GetDatabaseInstance());
-	auto macro_result = conn.Query(kEnrichDistinctMacroSql);
-	if (macro_result->HasError()) {
-		throw IOException("duckagent: failed to register ai_enrich_distinct macro: %s", macro_result->GetError());
-	}
 }
 
 void DuckagentExtension::Load(ExtensionLoader &loader) {

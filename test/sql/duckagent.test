@@ -5,13 +5,12 @@
 # Require ensures this file runs with the extension loaded.
 require duckagent
 
-# The table macro must bind without loading a model or running inference.
+# The scalar function must bind without loading a model or running inference.
 statement ok
-CREATE TABLE enrich_source(key VARCHAR, content VARCHAR);
+CREATE TABLE enrich_source(content VARCHAR);
 
 statement ok
-INSERT INTO enrich_source VALUES ('acme', 'Acme'), ('acme', 'Acme duplicate'), ('beta', 'Beta');
+INSERT INTO enrich_source VALUES ('Acme'), ('Acme duplicate'), ('Beta');
 
 statement ok
-EXPLAIN SELECT *
-FROM ai_enrich_distinct(enrich_source, key, content, '["kind"]');
+EXPLAIN SELECT ai_enrich(content, '["kind"]') FROM enrich_source;

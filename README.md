@@ -8,16 +8,9 @@ It implements `ai_enrich`, a scalar function in the spirit of Databricks' [`ai_e
 
 ```sql
 SELECT ai_enrich(
-    'Anthropic is an AI safety company based in San Francisco.',
+    'Northwind Roasters is a coffee company based in Portland, Oregon.',
     '["industry","headquarters_city"]'
 );
-```
-```
-┌────────────────────────────────────────────────────────────────────────────┐
-│ struct(industry varchar, headquarters_city varchar)                        │
-├────────────────────────────────────────────────────────────────────────────┤
-│ {'industry': Artificial Intelligence, 'headquarters_city': San Francisco}  │
-└────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Status
@@ -55,7 +48,7 @@ export DUCKAGENT_MODEL_PATH=/path/to/your-model.gguf
 LOAD 'build/release/extension/duckagent/duckagent.duckdb_extension';
 
 SELECT ai_enrich(
-    'Anthropic is an AI safety company based in San Francisco.',
+    'Northwind Roasters is a coffee company based in Portland, Oregon.',
     '["industry","headquarters_city"]'
 );
 ```
@@ -105,20 +98,7 @@ This turns "N rows" into "N distinct values" — often a 50–200x reduction in 
 
 If your data is genuinely high-cardinality on every column that matters (free text, unique IDs), this optimization doesn't apply — there's no way around one generation per row in that case with the current architecture.
 
-`ai_enrich_distinct` packages the same pattern as a table macro. It returns one enrichment per distinct key; join its result back to the source table:
-
-```sql
-SELECT t.*, e.enrichment.*
-FROM big_table AS t
-JOIN ai_enrich_distinct(
-    big_table,
-    company_name,
-    company_name || ' is a company.',
-    '["industry","headquarters_city","year_founded"]'
-) AS e ON t.company_name = e.ai_enrich_distinct_key;
-```
-
-`content_expr` may use any column from the source relation. Choose a key whose identical values should receive identical enrichment. Use `IS NOT DISTINCT FROM` instead of `=` in the join when the key can be `NULL` and those rows should be retained.
+Choose a key whose identical values should receive identical enrichment. The `USING` join above does not match `NULL` keys; use `IS NOT DISTINCT FROM` if null keys should match.
 
 ## Known limitations
 
@@ -135,7 +115,6 @@ This is v1, scoped deliberately narrow:
 
 Roughly in priority order:
 
-- [x] `ai_enrich_distinct` — table macro for deduplicate-then-broadcast enrichment
 - [ ] Per-context thread-count tuning, so DuckDB-level row parallelism scales cleanly instead of each model context competing for the whole machine
 - [ ] `options` parameter (`instructions`, `enableRationale`)
 - [ ] Typed/nested/enum schema (the "advanced schema" form)
@@ -150,10 +129,4 @@ Roughly in priority order:
 - `agent.cpp` is text-only; it has no multimodal/image input support (confirmed by inspecting its `Model` class directly), so this extension has no vision-related functionality and none is planned around it.
 - Model weights are loaded once per process and shared across queries; each thread gets its own `Model` context (its own KV cache), consistent with DuckDB's per-thread scalar function execution model.
 
-## Building
-
-See [Quick start](#quick-start) above for the common path. A few additional notes:
-
-- No VCPKG/external package dependencies are required — the template's original OpenSSL example dependency has been removed since `ai_enrich` doesn't need it.
-- `make test` runs the SQL test suite under `./test/sql`.
-- See `docs/UPDATING.md` for notes on keeping the DuckDB submodule in sync with upstream.
+For dependency and DuckDB update notes, see [docs/UPDATING.md](docs/UPDATING.md).
