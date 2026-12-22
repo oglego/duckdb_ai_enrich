@@ -428,14 +428,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(ai_enrich_fun);
 }
 
-void AIEnrichExtension::Load(ExtensionLoader &loader) {
+void AiEnrichExtension::Load(ExtensionLoader &loader) {
 	LoadInternal(loader);
 }
-std::string AIEnrichExtension::Name() {
+std::string AiEnrichExtension::Name() {
 	return "ai_enrich";
 }
 
-std::string AIEnrichExtension::Version() const {
+std::string AiEnrichExtension::Version() const {
 #ifdef EXT_VERSION_AI_ENRICH
 	return EXT_VERSION_AI_ENRICH;
 #else
