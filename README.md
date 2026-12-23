@@ -119,7 +119,6 @@ This is v1, scoped deliberately narrow:
 
 Roughly in priority order:
 
-- [ ] Per-context thread-count tuning, so DuckDB-level row parallelism scales cleanly instead of each model context competing for the whole machine
 - [ ] `options` parameter (`instructions`, `enableRationale`)
 - [ ] Typed/nested/enum schema (the "advanced schema" form)
 - [ ] `AI_ENRICH_MODEL_PATH` → a real `SET ai_enrich_model_path` extension setting

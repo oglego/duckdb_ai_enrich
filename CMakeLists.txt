@@ -13,17 +13,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include_directories(src/include)
 
-#===--------------------------------------------------------------------===#
-# agent.cpp - local LLM agent runtime (llama.cpp-backed), used to implement
-# ai_enrich. Pulled in via FetchContent rather than as a git submodule so the
-# extension repo stays self-contained; pin GIT_TAG to a specific commit once
-# we've settled on a version to build against.
-#===--------------------------------------------------------------------===#
+# agent.cpp: local, llama.cpp-backed LLM agent runtime used by ai_enrich.
 include(FetchContent)
 
-# Keep agent.cpp's own build minimal: we only need the `model` (and, later,
-# `agent` for the tool-calling loop) targets, not its examples/tests/MCP/OAuth
-# extras.
+# Skip agent.cpp's optional extras.
 set(AGENT_CPP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(AGENT_CPP_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(AGENT_CPP_BUILD_MCP OFF CACHE BOOL "" FORCE)
@@ -43,8 +36,6 @@ set(EXTENSION_SOURCES src/ai_enrich_extension.cpp)
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
 
-# Link agent.cpp's `agent` target (pulls in `model` + llama.cpp transitively)
-# into both the static library and the loadable extension.
 target_link_libraries(${EXTENSION_NAME} agent-cpp::agent)
 target_link_libraries(${LOADABLE_EXTENSION_NAME} agent-cpp::agent)
 target_include_directories(${EXTENSION_NAME} PRIVATE duckdb/third_party/yyjson/include)
