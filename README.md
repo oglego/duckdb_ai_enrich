@@ -30,6 +30,8 @@ You'll need a GGUF model file. Anything llama.cpp supports works; for `ai_enrich
 ### 2. Build
 
 ```sh
+git clone --recurse-submodules https://github.com/oglego/duckdb_ai_enrich
+cd duckdb_ai_enrich
 GEN=ninja make
 ```
 
@@ -76,6 +78,7 @@ Grammar-constrained decoding (a GBNF grammar built per-query from your schema) g
 - Caps each field value's length during generation, so a model can't ramble indefinitely into a field
 - Runs a sanity check on each generated value (rejects empty values, stray structural characters, URLs, path-like fragments)
 - Automatically retries a row once, at a higher sampling temperature, if any field fails that check — since a small model stuck in a bad deterministic decoding path can often escape it with a different sampling path
+- Reuses results for repeated inputs (cached per worker thread)
 - Falls back to `NULL` for a field that's still bad after the retry, rather than displaying wrong-but-plausible-looking data
 
 None of this can fix a model confidently stating an incorrect fact in a clean, well-formatted way — that's a genuine capability limit of small local models, not something a sanity filter can catch. Bigger/less-quantized models are more accurate; see below.
@@ -88,10 +91,10 @@ None of this can fix a model confidently stating an incorrect fact in a clean, w
 
 ```sql
 CREATE TABLE company_enrichment AS
-SELECT DISTINCT company_name,
+SELECT company_name,
        ai_enrich(company_name || ' is a company.',
                  '["industry","headquarters_city","year_founded"]') AS enrichment
-FROM big_table;
+FROM (SELECT DISTINCT company_name FROM big_table);
 
 SELECT t.*, e.enrichment.*
 FROM big_table t
@@ -113,6 +116,8 @@ This is v1, scoped deliberately narrow:
 - **No `options` parameter** — no way to pass custom `instructions` or toggle rationale output yet.
 - **`AI_ENRICH_MODEL_PATH` is an env var**, not a proper extension setting.
 - **Single model path is process-wide** — the first model loaded via `AI_ENRICH_MODEL_PATH` is shared for the life of the process; there's no per-query model override.
+- **Inputs are limited by a 4,096-token context** (prompt and output); inference failures raise an error.
+- **Values are guesses** — the model is asked to fill every field, so verify anything that matters.
 - **Small local models can be confidently wrong** — no fact-checking or grounding exists yet to catch this class of error.
 
 ## Roadmap
@@ -123,7 +128,6 @@ Roughly in priority order:
 - [ ] Typed/nested/enum schema (the "advanced schema" form)
 - [ ] `AI_ENRICH_MODEL_PATH` → a real `SET ai_enrich_model_path` extension setting
 - [ ] `knowledge_sources` (grounding via web search / local vector index)
-- [ ] Pin the `agent.cpp` `FetchContent` dependency to a specific commit for reproducible builds (currently tracks `main`)
 
 ## Architecture notes
 

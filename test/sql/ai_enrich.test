@@ -14,3 +14,24 @@ INSERT INTO enrich_source VALUES ('Acme'), ('Acme duplicate'), ('Beta');
 
 statement ok
 EXPLAIN SELECT ai_enrich(content, '["kind"]') FROM enrich_source;
+
+statement error
+SELECT ai_enrich(content, '["kind","Kind"]') FROM enrich_source;
+----
+must be unique
+
+statement error
+SELECT ai_enrich(content, '[]') FROM enrich_source;
+----
+at least one field name
+
+statement error
+SELECT ai_enrich(content, content) FROM enrich_source;
+----
+constant string
+
+# NULL content yields a NULL struct without loading a model.
+query I
+SELECT ai_enrich(NULL, '["kind"]') IS NULL;
+----
+true

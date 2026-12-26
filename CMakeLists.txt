@@ -26,7 +26,7 @@ set(AGENT_CPP_BUNDLED_LLAMA ON CACHE BOOL "" FORCE)
 FetchContent_Declare(
   agent_cpp
   GIT_REPOSITORY https://github.com/mozilla-ai/agent.cpp.git
-  GIT_TAG        main # TODO: pin to a specific commit for reproducible builds
+  GIT_TAG        9d6a457ad618678c2611e170b40f01f36e1b8c91
   GIT_SUBMODULES_RECURSE TRUE
 )
 FetchContent_MakeAvailable(agent_cpp)

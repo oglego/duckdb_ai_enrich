@@ -1,0 +1,87 @@
+#pragma once
+
+// Pure helpers with no DuckDB or llama.cpp dependency, so they can be unit tested.
+
+#include <cctype>
+#include <cstddef>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace ai_enrich {
+
+// Cap on one generated value in code points, enforced by the grammar and the sanity check.
+static constexpr size_t MAX_FIELD_VALUE_LENGTH = 120;
+
+inline size_t Utf8Length(const std::string &value) {
+	size_t length = 0;
+	for (unsigned char c : value) {
+		length += (c & 0xC0) != 0x80;
+	}
+	return length;
+}
+
+// Trims whitespace, then returns "" for the common failure modes of small models.
+inline std::string CleanValue(const std::string &value) {
+	const char *whitespace = " \t\n\r\f\v";
+	const auto start = value.find_first_not_of(whitespace);
+	if (start == std::string::npos) {
+		return std::string();
+	}
+	const auto result = value.substr(start, value.find_last_not_of(whitespace) - start + 1);
+
+	const bool garbled = Utf8Length(result) > MAX_FIELD_VALUE_LENGTH ||
+	                     std::string("<{[/").find(result[0]) != std::string::npos || result.rfind("http://", 0) == 0 ||
+	                     result.rfind("https://", 0) == 0;
+	return garbled ? std::string() : result;
+}
+
+// DuckDB STRUCT field names are case-insensitive.
+inline bool HasDuplicateNames(const std::vector<std::string> &names) {
+	std::unordered_set<std::string> seen;
+	for (auto name : names) {
+		for (auto &c : name) {
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		}
+		if (!seen.insert(name).second) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// A flat JSON object with the fields in schema order.
+inline std::string BuildGrammar(const std::vector<std::string> &field_names) {
+	std::string grammar = R"(root ::= "{" ws)";
+	for (size_t i = 0; i < field_names.size(); i++) {
+		std::string name;
+		for (char c : field_names[i]) {
+			// Escape once for JSON, then again for the GBNF literal.
+			if (c == '"') {
+				name += R"(\\\")";
+			} else if (c == '\\') {
+				name += R"(\\\\)";
+			} else {
+				name += c;
+			}
+		}
+		if (i > 0) {
+			grammar += R"( "," ws)";
+		}
+		grammar += R"( "\")" + name + R"(\":" ws string)";
+	}
+	grammar += R"( "}" ws
+
+string ::=
+  "\"" (
+    [^"\\\x7F\x00-\x1F] |
+    "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+  ){0,)" + std::to_string(MAX_FIELD_VALUE_LENGTH) +
+	           R"(} "\"" ws
+
+ws ::= | " " | "\n" [ \t]{0,20}
+)";
+	return grammar;
+}
+
+} // namespace ai_enrich

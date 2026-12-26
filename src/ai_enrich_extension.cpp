@@ -1,10 +1,12 @@
 #define DUCKDB_EXTENSION_MAIN
 
 #include "ai_enrich_extension.hpp"
+#include "ai_enrich_utils.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "yyjson.hpp"
@@ -19,13 +21,16 @@
 #include <cstdlib>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 namespace duckdb {
 
 using namespace duckdb_yyjson;
 
-// Cap on one generated value, enforced by both the grammar and the sanity check.
-static constexpr idx_t MAX_FIELD_VALUE_LENGTH = 120;
+// Context window per worker: prompt plus generated output. Longer rows raise an error.
+static constexpr int CONTEXT_SIZE = 4096;
+// Distinct inputs remembered per worker, so repeated values are generated once.
+static constexpr idx_t MAX_CACHE_ENTRIES = 4096;
 // The first attempt is greedy; the retry samples to escape greedy failures.
 static constexpr float RETRY_TEMPERATURE = 0.7F;
 
@@ -79,6 +84,9 @@ static vector<string> ParseSchema(const string &schema_json) {
 	if (fields.empty()) {
 		throw InvalidInputException("ai_enrich: schema array must contain at least one field name");
 	}
+	if (ai_enrich::HasDuplicateNames(fields)) {
+		throw InvalidInputException("ai_enrich: schema field names must be unique (case-insensitive)");
+	}
 	return fields;
 }
 
@@ -103,32 +111,8 @@ static unique_ptr<FunctionData> AIEnrichBind(ClientContext &context, ScalarFunct
 }
 
 //===--------------------------------------------------------------------===//
-// Prompt and grammar
+// Prompt
 //===--------------------------------------------------------------------===//
-// A flat JSON object with the fields in schema order.
-static string BuildGrammar(const vector<string> &field_names) {
-	string grammar = R"(root ::= "{" ws)";
-	for (idx_t i = 0; i < field_names.size(); i++) {
-		auto name = StringUtil::Replace(StringUtil::Replace(field_names[i], "\\", "\\\\"), "\"", "\\\"");
-		if (i > 0) {
-			grammar += R"( "," ws)";
-		}
-		grammar += R"( "\")" + name + R"(\":" ws string)";
-	}
-	grammar += R"( "}" ws
-
-string ::=
-  "\"" (
-    [^"\\\x7F\x00-\x1F] |
-    "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4})
-  ){0,)" + std::to_string(MAX_FIELD_VALUE_LENGTH) +
-	           R"(} "\"" ws
-
-ws ::= | " " | "\n" [ \t]{0,20}
-)";
-	return grammar;
-}
-
 static string BuildInstructions(const vector<string> &field_names) {
 	return "You are a data enrichment assistant. Given a row of input data, infer the value of each of the "
 	       "following fields using your own knowledge: " +
@@ -178,12 +162,12 @@ static agent_cpp::Agent CreateAgent(const agent_cpp::ModelConfig &config, const 
 }
 
 struct AIEnrichLocalState : public FunctionLocalState {
-	AIEnrichLocalState(agent_cpp::Agent agent_p, agent_cpp::Agent retry_agent_p)
-	    : agent(std::move(agent_p)), retry_agent(std::move(retry_agent_p)) {
-	}
-
-	agent_cpp::Agent agent;
-	agent_cpp::Agent retry_agent;
+	agent_cpp::ModelConfig config;
+	string instructions;
+	// Created on first use: most queries never need the retry context.
+	unique_ptr<agent_cpp::Agent> agent;
+	unique_ptr<agent_cpp::Agent> retry_agent;
+	std::unordered_map<string, vector<string>> cache;
 };
 
 static unique_ptr<FunctionLocalState> AIEnrichInitLocalState(ExpressionState &state, const BoundFunctionExpression &,
@@ -194,40 +178,29 @@ static unique_ptr<FunctionLocalState> AIEnrichInitLocalState(ExpressionState &st
 	auto workers = MaxValue<int32_t>(1, TaskScheduler::GetScheduler(state.GetContext()).NumberOfThreads());
 	auto threads = MaxValue<int>(1, static_cast<int>(std::thread::hardware_concurrency()) / workers);
 
-	agent_cpp::ModelConfig config;
-	config.grammar = BuildGrammar(field_names);
-	config.temp = 0.0F;
-	config.n_threads = threads;
-	config.n_threads_batch = threads;
-	auto retry_config = config;
-	retry_config.temp = RETRY_TEMPERATURE;
-
-	auto instructions = BuildInstructions(field_names);
-	auto agent = CreateAgent(config, instructions);
-	auto retry_agent = CreateAgent(retry_config, instructions);
-	return make_uniq<AIEnrichLocalState>(std::move(agent), std::move(retry_agent));
+	auto result = make_uniq<AIEnrichLocalState>();
+	result->config.grammar = ai_enrich::BuildGrammar(field_names);
+	result->config.temp = 0.0F;
+	result->config.n_ctx = CONTEXT_SIZE;
+	result->config.n_threads = threads;
+	result->config.n_threads_batch = threads;
+	result->instructions = BuildInstructions(field_names);
+	return std::move(result);
 }
 
 //===--------------------------------------------------------------------===//
 // Execute
 //===--------------------------------------------------------------------===//
-// Trims leading whitespace and '+', then returns "" for the common failure
-// modes of small models, even when they are grammar-valid.
-static string CleanValue(string value) {
-	idx_t start = 0;
-	while (start < value.size() && (value[start] == '+' || StringUtil::CharacterIsSpace(value[start]))) {
-		start++;
+static void CheckInterrupt(ClientContext &context) {
+	if (context.IsInterrupted()) {
+		throw InterruptException();
 	}
-	value.erase(0, start);
-
-	bool garbled = value.size() > MAX_FIELD_VALUE_LENGTH || value.find_first_of("<>{}[]") != string::npos ||
-	               StringUtil::StartsWith(value, "/") || StringUtil::StartsWith(value, "http://") ||
-	               StringUtil::StartsWith(value, "https://");
-	return garbled ? string() : value;
 }
 
 // Runs one agent turn. Returns one entry per field, "" where there is no usable value.
-static vector<string> Generate(agent_cpp::Agent &agent, const string &content, const vector<string> &field_names) {
+// Inference failures are errors, so they can't be mistaken for "the model didn't know".
+static vector<string> Generate(ClientContext &context, agent_cpp::Agent &agent, const string &content,
+                               const vector<string> &field_names) {
 	vector<string> values(field_names.size());
 
 	std::vector<common_chat_msg> messages(1);
@@ -236,9 +209,12 @@ static vector<string> Generate(agent_cpp::Agent &agent, const string &content, c
 
 	string response;
 	try {
-		response = agent.run_loop(messages);
-	} catch (const agent_cpp::Error &) {
-		return values;
+		// The callback runs for every token, so a long generation can be cancelled.
+		response = agent.run_loop(messages, [&context](const std::string &) { CheckInterrupt(context); });
+	} catch (const InterruptException &) {
+		throw;
+	} catch (const std::exception &e) {
+		throw IOException("ai_enrich: inference failed: %s", e.what());
 	}
 
 	auto doc = ReadJson(response);
@@ -251,32 +227,62 @@ static vector<string> Generate(agent_cpp::Agent &agent, const string &content, c
 		if (!yyjson_is_str(value)) {
 			return vector<string>(field_names.size());
 		}
-		values[i] = CleanValue(string(yyjson_get_str(value), yyjson_get_len(value)));
+		values[i] = ai_enrich::CleanValue(string(yyjson_get_str(value), yyjson_get_len(value)));
 	}
 	return values;
 }
 
+static bool HasMissing(const vector<string> &values) {
+	return std::any_of(values.begin(), values.end(), [](const string &v) { return v.empty(); });
+}
+
 // Rows with a rejected value get one sampled retry; values still rejected become NULL.
+static vector<string> Enrich(ClientContext &context, AIEnrichLocalState &local, const string &content,
+                             const vector<string> &field_names) {
+	if (!local.agent) {
+		local.agent = make_uniq<agent_cpp::Agent>(CreateAgent(local.config, local.instructions));
+	}
+	auto values = Generate(context, *local.agent, content, field_names);
+	if (!HasMissing(values)) {
+		return values;
+	}
+	if (!local.retry_agent) {
+		auto retry_config = local.config;
+		retry_config.temp = RETRY_TEMPERATURE;
+		local.retry_agent = make_uniq<agent_cpp::Agent>(CreateAgent(retry_config, local.instructions));
+	}
+	auto retry = Generate(context, *local.retry_agent, content, field_names);
+	for (idx_t i = 0; i < values.size(); i++) {
+		if (values[i].empty()) {
+			values[i] = std::move(retry[i]);
+		}
+	}
+	return values;
+}
+
 static void AIEnrichFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &field_names = state.expr.Cast<BoundFunctionExpression>().bind_info->Cast<AIEnrichBindData>().field_names;
 	auto &local = ExecuteFunctionState::GetFunctionState(state)->Cast<AIEnrichLocalState>();
+	auto &context = state.GetContext();
 	auto &children = StructVector::GetEntries(result);
 
 	for (idx_t row = 0; row < args.size(); row++) {
+		CheckInterrupt(context);
 		auto content = args.GetValue(0, row);
-		vector<string> values(field_names.size());
-		if (!content.IsNull()) {
-			auto text = content.ToString();
-			values = Generate(local.agent, text, field_names);
-			if (std::any_of(values.begin(), values.end(), [](const string &v) { return v.empty(); })) {
-				auto retry = Generate(local.retry_agent, text, field_names);
-				for (idx_t i = 0; i < values.size(); i++) {
-					if (values[i].empty()) {
-						values[i] = std::move(retry[i]);
-					}
-				}
-			}
+		if (content.IsNull()) {
+			FlatVector::SetNull(result, row, true);
+			continue;
 		}
+		auto text = content.ToString();
+		auto entry = local.cache.find(text);
+		if (entry == local.cache.end()) {
+			auto values = Enrich(context, local, text, field_names);
+			if (local.cache.size() >= MAX_CACHE_ENTRIES) {
+				local.cache.clear();
+			}
+			entry = local.cache.emplace(std::move(text), std::move(values)).first;
+		}
+		auto &values = entry->second;
 		for (idx_t i = 0; i < values.size(); i++) {
 			children[i]->SetValue(row, values[i].empty() ? Value(LogicalType::VARCHAR) : Value(values[i]));
 		}
@@ -291,6 +297,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                         AIEnrichFun, AIEnrichBind, /*bind_extended=*/nullptr, /*statistics=*/nullptr,
 	                         AIEnrichInitLocalState);
 	ai_enrich.null_handling = FunctionNullHandling::SPECIAL_HANDLING;
+	// Sampled retries make results non-deterministic, and inference must not run during planning.
+	ai_enrich.SetVolatile();
 	loader.RegisterFunction(ai_enrich);
 }
 
