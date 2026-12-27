@@ -79,7 +79,7 @@ Grammar-constrained decoding (a GBNF grammar built per-query from your schema) g
 - Runs a sanity check on each generated value (rejects empty values, stray structural characters, URLs, path-like fragments)
 - Automatically retries a row once, at a higher sampling temperature, if any field fails that check — since a small model stuck in a bad deterministic decoding path can often escape it with a different sampling path
 - Reuses results for repeated inputs within a query, so identical rows get identical answers
-- Returns `NULL` for a field that still fails the check after the retry. URLs are only accepted for fields whose name contains `url`, `website`, `homepage` or `link`
+- Returns `NULL` for a field that still fails the check after the retry. URLs are only accepted for fields whose name includes a word such as `url`, `website`, `homepage` or `link`
 
 These checks only catch badly formed values. The model is asked to guess every field, so a wrong but plausible answer passes.
 
@@ -90,11 +90,12 @@ None of this can fix a model confidently stating an incorrect fact in a clean, w
 | Setting | Default | Meaning |
 |---|---|---|
 | `ai_enrich_context_size` | `4096` | Tokens for prompt and output, per worker. Larger values use more memory. |
-| `ai_enrich_on_error` | `'null'` | If inference fails on a row (for example, it is too long), return `NULL` for it, or `'error'` to stop the query. |
+| `ai_enrich_on_error` | `'error'` | If inference fails on a row (for example, it is too long), stop the query. Set to `'null'` to return `NULL` for that row and continue. |
 
-Failed rows are logged as warnings. DuckDB logging is off by default:
+With `'null'`, failed rows are logged as warnings. DuckDB logging is off by default, so turn it on to see them:
 
 ```sql
+SET ai_enrich_on_error = 'null';
 CALL enable_logging(level = 'warning');
 SELECT message FROM duckdb_logs WHERE message LIKE 'ai_enrich%';
 ```

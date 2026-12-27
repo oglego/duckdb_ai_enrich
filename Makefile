@@ -14,4 +14,7 @@ test_utils:
 	$(CXX) -std=c++17 -Wall -Wextra -I$(PROJ_DIR)src/include $(PROJ_DIR)test/test_utils.cpp -o build/test_utils
 	./build/test_utils
 
+# Not hooked in on Windows, where these Unix-style commands may not work.
+ifneq ($(OS),Windows_NT)
 test_release test_debug: test_utils
+endif

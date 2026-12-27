@@ -33,5 +33,12 @@ int main() {
 	CHECK(AllowsUrl("Company_Website"));
 	CHECK(AllowsUrl("logo_url"));
 	CHECK(!AllowsUrl("industry"));
+	CHECK(AllowsUrl("companyURL"));
+	CHECK(AllowsUrl("Home Page Link"));
+	CHECK(!AllowsUrl("linkedin_followers"));
+	CHECK(!AllowsUrl("burlington_office"));
+	// A value that reached the grammar's limit was cut off, even if trimming would shorten it.
+	CHECK(CleanValue(std::string(120, 'a') + " ").empty());
+	CHECK(BuildGrammar({"a"}).find("{0,121}") != std::string::npos);
 	std::cout << "ok\n";
 }

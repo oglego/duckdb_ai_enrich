@@ -200,7 +200,7 @@ struct AIEnrichCache : public ClientContextState {
 
 struct AIEnrichLocalState : public FunctionLocalState {
 	agent_cpp::ModelConfig config;
-	bool null_on_error = true;
+	bool null_on_error = false;
 	// Everything besides the row content that affects the answer.
 	string cache_prefix;
 	string instructions;
@@ -399,7 +399,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption(CONTEXT_SIZE_SETTING, "ai_enrich: context window in tokens, per worker",
 	                          LogicalType::BIGINT, Value::BIGINT(DEFAULT_CONTEXT_SIZE), CheckContextSize);
 	config.AddExtensionOption(ON_ERROR_SETTING, "ai_enrich: 'null' or 'error' when inference fails on a row",
-	                          LogicalType::VARCHAR, Value("null"), CheckOnError);
+	                          LogicalType::VARCHAR, Value("error"), CheckOnError);
 }
 
 void AiEnrichExtension::Load(ExtensionLoader &loader) {

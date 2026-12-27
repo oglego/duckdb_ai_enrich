@@ -49,8 +49,13 @@ assert distinct[0] == 3, distinct
 print("ok: one answer per input across workers")
 con.execute("SET threads = 1")
 
-con.execute("SET ai_enrich_context_size = 512")
-table("CASE WHEN i = 1 THEN repeat('x ', 2000) ELSE 'Acme' END", 3)
+# The tiny model uses about one token per character.
+con.execute("SET ai_enrich_context_size = 2048")
+table("CASE WHEN i = 1 THEN repeat('x ', 1500) ELSE 'Acme' END", 3)
+fails(QUERY, "inference failed")
+print("ok: a failed row stops the query by default")
+
+con.execute("SET ai_enrich_on_error = 'null'")
 con.execute("CALL enable_logging(level = 'warning')")
 rows = [r[0] for r in con.execute(QUERY).fetchall()]
 assert rows[1] is None and rows[0] is not None and rows[2] is not None, rows
@@ -60,7 +65,7 @@ print("ok: bad row is NULL and logged")
 
 con.execute("SET ai_enrich_on_error = 'error'")
 fails(QUERY, "inference failed")
-print("ok: strict mode")
+print("ok: strict mode can be restored")
 
 con.execute("SET ai_enrich_context_size = 4096")
 assert con.execute(QUERY).fetchall()[1][0] is not None

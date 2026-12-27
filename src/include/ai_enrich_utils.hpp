@@ -10,7 +10,8 @@
 
 namespace ai_enrich {
 
-// Cap on one generated value in code points, enforced by the grammar and the sanity check.
+// Longest accepted value in code points. The grammar allows one more, so that a value
+// which was cut off can be told apart and rejected.
 static constexpr size_t MAX_FIELD_VALUE_LENGTH = 120;
 
 inline size_t Utf8Length(const std::string &value) {
@@ -28,19 +29,35 @@ inline std::string ToLower(std::string value) {
 	return value;
 }
 
-// Whether a field's name says its value should be a URL.
+// Whether a field's name says its value should be a URL. Matches whole words only,
+// split at punctuation, spaces and lower-to-upper case changes.
 inline bool AllowsUrl(const std::string &field_name) {
-	const auto name = ToLower(field_name);
-	for (const char *hint : {"url", "website", "homepage", "link"}) {
-		if (name.find(hint) != std::string::npos) {
-			return true;
+	static const std::unordered_set<std::string> url_words = {"url",     "urls",     "link",     "links",
+	                                                          "website", "websites", "homepage", "websiteurl"};
+	std::string word;
+	bool previous_lower = false;
+	for (unsigned char c : field_name + " ") {
+		const bool boundary = !std::isalnum(c) || (previous_lower && std::isupper(c));
+		if (boundary) {
+			if (url_words.count(ToLower(word))) {
+				return true;
+			}
+			word.clear();
 		}
+		if (std::isalnum(c)) {
+			word += static_cast<char>(c);
+		}
+		previous_lower = std::islower(c) != 0;
 	}
 	return false;
 }
 
 // Trims whitespace, then returns "" for the common failure modes of small models.
 inline std::string CleanValue(const std::string &value, bool allow_url = false) {
+	// Checked before trimming, which could otherwise hide that the value was cut off.
+	if (Utf8Length(value) > MAX_FIELD_VALUE_LENGTH) {
+		return std::string();
+	}
 	const char *whitespace = " \t\n\r\f\v";
 	const auto start = value.find_first_not_of(whitespace);
 	if (start == std::string::npos) {
@@ -48,8 +65,7 @@ inline std::string CleanValue(const std::string &value, bool allow_url = false) 
 	}
 	const auto result = value.substr(start, value.find_last_not_of(whitespace) - start + 1);
 
-	const bool garbled = Utf8Length(result) > MAX_FIELD_VALUE_LENGTH ||
-	                     std::string("<{[/").find(result[0]) != std::string::npos ||
+	const bool garbled = std::string("<{[/").find(result[0]) != std::string::npos ||
 	                     (!allow_url && (result.rfind("http://", 0) == 0 || result.rfind("https://", 0) == 0));
 	return garbled ? std::string() : result;
 }
@@ -91,7 +107,7 @@ string ::=
   "\"" (
     [^"\\\x7F\x00-\x1F] |
     "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4})
-  ){0,)" + std::to_string(MAX_FIELD_VALUE_LENGTH) +
+  ){0,)" + std::to_string(MAX_FIELD_VALUE_LENGTH + 1) +
 	           R"(} "\"" ws
 
 ws ::= | " " | "\n" [ \t]{0,20}
