@@ -35,3 +35,13 @@ query I
 SELECT ai_enrich(NULL, '["kind"]') IS NULL;
 ----
 true
+
+statement error
+SET ai_enrich_context_size = 1;
+----
+must be between
+
+statement error
+SET ai_enrich_on_error = 'ignore';
+----
+must be 'null' or 'error'

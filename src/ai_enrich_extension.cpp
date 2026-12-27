@@ -4,9 +4,12 @@
 #include "ai_enrich_utils.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "yyjson.hpp"
@@ -27,9 +30,13 @@ namespace duckdb {
 
 using namespace duckdb_yyjson;
 
-// Context window per worker: prompt plus generated output. Longer rows raise an error.
-static constexpr int CONTEXT_SIZE = 4096;
-// Distinct inputs remembered per worker, so repeated values are generated once.
+// Setting names, and the bounds for the context window (prompt plus generated output).
+static constexpr const char *CONTEXT_SIZE_SETTING = "ai_enrich_context_size";
+static constexpr const char *ON_ERROR_SETTING = "ai_enrich_on_error";
+static constexpr int64_t DEFAULT_CONTEXT_SIZE = 4096;
+static constexpr int64_t MIN_CONTEXT_SIZE = 256;
+static constexpr int64_t MAX_CONTEXT_SIZE = 131072;
+// Distinct inputs remembered per query.
 static constexpr idx_t MAX_CACHE_ENTRIES = 4096;
 // The first attempt is greedy; the retry samples to escape greedy failures.
 static constexpr float RETRY_TEMPERATURE = 0.7F;
@@ -161,14 +168,52 @@ static agent_cpp::Agent CreateAgent(const agent_cpp::ModelConfig &config, const 
 	}
 }
 
+// Results shared by all workers of a query, so identical inputs get identical answers.
+struct AIEnrichCache : public ClientContextState {
+	std::mutex lock;
+	std::unordered_map<string, vector<string>> entries;
+
+	bool Find(const string &key, vector<string> &values) {
+		std::lock_guard<std::mutex> guard(lock);
+		auto entry = entries.find(key);
+		if (entry == entries.end()) {
+			return false;
+		}
+		values = entry->second;
+		return true;
+	}
+
+	// If another worker got there first, its answer replaces ours.
+	void Store(const string &key, vector<string> &values) {
+		std::lock_guard<std::mutex> guard(lock);
+		if (entries.size() >= MAX_CACHE_ENTRIES) {
+			entries.clear();
+		}
+		values = entries.emplace(key, values).first->second;
+	}
+
+	void QueryEnd() override {
+		std::lock_guard<std::mutex> guard(lock);
+		entries.clear();
+	}
+};
+
 struct AIEnrichLocalState : public FunctionLocalState {
 	agent_cpp::ModelConfig config;
+	bool null_on_error = true;
+	// Everything besides the row content that affects the answer.
+	string cache_prefix;
 	string instructions;
 	// Created on first use: most queries never need the retry context.
 	unique_ptr<agent_cpp::Agent> agent;
 	unique_ptr<agent_cpp::Agent> retry_agent;
-	std::unordered_map<string, vector<string>> cache;
 };
+
+static Value GetSetting(ClientContext &context, const char *name) {
+	Value value;
+	context.TryGetCurrentSetting(name, value);
+	return value;
+}
 
 static unique_ptr<FunctionLocalState> AIEnrichInitLocalState(ExpressionState &state, const BoundFunctionExpression &,
                                                              FunctionData *bind_data) {
@@ -181,7 +226,15 @@ static unique_ptr<FunctionLocalState> AIEnrichInitLocalState(ExpressionState &st
 	auto result = make_uniq<AIEnrichLocalState>();
 	result->config.grammar = ai_enrich::BuildGrammar(field_names);
 	result->config.temp = 0.0F;
-	result->config.n_ctx = CONTEXT_SIZE;
+	auto &context = state.GetContext();
+	result->config.n_ctx = static_cast<int>(GetSetting(context, CONTEXT_SIZE_SETTING).GetValue<int64_t>());
+	result->null_on_error = GetSetting(context, ON_ERROR_SETTING).ToString() == "null";
+	result->cache_prefix = std::to_string(result->config.n_ctx) + '\n';
+	for (auto &field : field_names) {
+		// Field names can't contain control characters, so '\n' is an unambiguous separator.
+		result->cache_prefix += field + '\n';
+	}
+	result->cache_prefix += '\n';
 	result->config.n_threads = threads;
 	result->config.n_threads_batch = threads;
 	result->instructions = BuildInstructions(field_names);
@@ -198,7 +251,7 @@ static void CheckInterrupt(ClientContext &context) {
 }
 
 // Runs one agent turn. Returns one entry per field, "" where there is no usable value.
-// Inference failures are errors, so they can't be mistaken for "the model didn't know".
+// Throws IOException if inference itself fails.
 static vector<string> Generate(ClientContext &context, agent_cpp::Agent &agent, const string &content,
                                const vector<string> &field_names) {
 	vector<string> values(field_names.size());
@@ -227,7 +280,8 @@ static vector<string> Generate(ClientContext &context, agent_cpp::Agent &agent, 
 		if (!yyjson_is_str(value)) {
 			return vector<string>(field_names.size());
 		}
-		values[i] = ai_enrich::CleanValue(string(yyjson_get_str(value), yyjson_get_len(value)));
+		values[i] = ai_enrich::CleanValue(string(yyjson_get_str(value), yyjson_get_len(value)),
+		                                  ai_enrich::AllowsUrl(field_names[i]));
 	}
 	return values;
 }
@@ -236,34 +290,57 @@ static bool HasMissing(const vector<string> &values) {
 	return std::any_of(values.begin(), values.end(), [](const string &v) { return v.empty(); });
 }
 
+// Runs one attempt. A failure either stops the query or, with ai_enrich_on_error = 'null',
+// is logged and reported by returning false. Model loading errors always stop the query.
+static bool TryGenerate(ClientContext &context, AIEnrichLocalState &local, unique_ptr<agent_cpp::Agent> &agent,
+                        float temperature, const string &content, const vector<string> &field_names,
+                        vector<string> &values) {
+	if (!agent) {
+		auto config = local.config;
+		config.temp = temperature;
+		agent = make_uniq<agent_cpp::Agent>(CreateAgent(config, local.instructions));
+		CheckInterrupt(context);
+	}
+	try {
+		values = Generate(context, *agent, content, field_names);
+		return true;
+	} catch (const IOException &e) {
+		// The context may be half-updated after a failure, so start a fresh one next time.
+		agent.reset();
+		if (!local.null_on_error) {
+			throw;
+		}
+		DUCKDB_LOG_WARNING(context, "%s", ErrorData(e).RawMessage());
+		return false;
+	}
+}
+
 // Rows with a rejected value get one sampled retry; values still rejected become NULL.
-static vector<string> Enrich(ClientContext &context, AIEnrichLocalState &local, const string &content,
-                             const vector<string> &field_names) {
-	if (!local.agent) {
-		local.agent = make_uniq<agent_cpp::Agent>(CreateAgent(local.config, local.instructions));
+// Returns false if no attempt succeeded.
+static bool Enrich(ClientContext &context, AIEnrichLocalState &local, const string &content,
+                   const vector<string> &field_names, vector<string> &values) {
+	if (!TryGenerate(context, local, local.agent, 0.0F, content, field_names, values)) {
+		return false;
 	}
-	auto values = Generate(context, *local.agent, content, field_names);
 	if (!HasMissing(values)) {
-		return values;
+		return true;
 	}
-	if (!local.retry_agent) {
-		auto retry_config = local.config;
-		retry_config.temp = RETRY_TEMPERATURE;
-		local.retry_agent = make_uniq<agent_cpp::Agent>(CreateAgent(retry_config, local.instructions));
-	}
-	auto retry = Generate(context, *local.retry_agent, content, field_names);
-	for (idx_t i = 0; i < values.size(); i++) {
-		if (values[i].empty()) {
-			values[i] = std::move(retry[i]);
+	vector<string> retry;
+	if (TryGenerate(context, local, local.retry_agent, RETRY_TEMPERATURE, content, field_names, retry)) {
+		for (idx_t i = 0; i < values.size(); i++) {
+			if (values[i].empty()) {
+				values[i] = std::move(retry[i]);
+			}
 		}
 	}
-	return values;
+	return true;
 }
 
 static void AIEnrichFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &field_names = state.expr.Cast<BoundFunctionExpression>().bind_info->Cast<AIEnrichBindData>().field_names;
 	auto &local = ExecuteFunctionState::GetFunctionState(state)->Cast<AIEnrichLocalState>();
 	auto &context = state.GetContext();
+	auto cache = context.registered_state->GetOrCreate<AIEnrichCache>("ai_enrich_cache");
 	auto &children = StructVector::GetEntries(result);
 
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -274,19 +351,36 @@ static void AIEnrichFun(DataChunk &args, ExpressionState &state, Vector &result)
 			continue;
 		}
 		auto text = content.ToString();
-		auto entry = local.cache.find(text);
-		if (entry == local.cache.end()) {
-			auto values = Enrich(context, local, text, field_names);
-			if (local.cache.size() >= MAX_CACHE_ENTRIES) {
-				local.cache.clear();
+		auto key = local.cache_prefix + text;
+		vector<string> values;
+		if (!cache->Find(key, values)) {
+			if (!Enrich(context, local, text, field_names, values)) {
+				// Failed rows are NULL, and are not cached.
+				FlatVector::SetNull(result, row, true);
+				continue;
 			}
-			entry = local.cache.emplace(std::move(text), std::move(values)).first;
+			cache->Store(key, values);
 		}
-		auto &values = entry->second;
 		for (idx_t i = 0; i < values.size(); i++) {
 			children[i]->SetValue(row, values[i].empty() ? Value(LogicalType::VARCHAR) : Value(values[i]));
 		}
 	}
+}
+
+static void CheckContextSize(ClientContext &, SetScope, Value &value) {
+	if (value.IsNull() || value.GetValue<int64_t>() < MIN_CONTEXT_SIZE ||
+	    value.GetValue<int64_t>() > MAX_CONTEXT_SIZE) {
+		throw InvalidInputException("%s must be between %d and %d", CONTEXT_SIZE_SETTING, MIN_CONTEXT_SIZE,
+		                            MAX_CONTEXT_SIZE);
+	}
+}
+
+static void CheckOnError(ClientContext &, SetScope, Value &value) {
+	auto mode = value.IsNull() ? string() : StringUtil::Lower(value.ToString());
+	if (mode != "null" && mode != "error") {
+		throw InvalidInputException("%s must be 'null' or 'error'", ON_ERROR_SETTING);
+	}
+	value = Value(mode);
 }
 
 //===--------------------------------------------------------------------===//
@@ -300,6 +394,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Sampled retries make results non-deterministic, and inference must not run during planning.
 	ai_enrich.SetVolatile();
 	loader.RegisterFunction(ai_enrich);
+
+	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
+	config.AddExtensionOption(CONTEXT_SIZE_SETTING, "ai_enrich: context window in tokens, per worker",
+	                          LogicalType::BIGINT, Value::BIGINT(DEFAULT_CONTEXT_SIZE), CheckContextSize);
+	config.AddExtensionOption(ON_ERROR_SETTING, "ai_enrich: 'null' or 'error' when inference fails on a row",
+	                          LogicalType::VARCHAR, Value("null"), CheckOnError);
 }
 
 void AiEnrichExtension::Load(ExtensionLoader &loader) {

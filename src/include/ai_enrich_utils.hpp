@@ -21,8 +21,26 @@ inline size_t Utf8Length(const std::string &value) {
 	return length;
 }
 
+inline std::string ToLower(std::string value) {
+	for (auto &c : value) {
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	}
+	return value;
+}
+
+// Whether a field's name says its value should be a URL.
+inline bool AllowsUrl(const std::string &field_name) {
+	const auto name = ToLower(field_name);
+	for (const char *hint : {"url", "website", "homepage", "link"}) {
+		if (name.find(hint) != std::string::npos) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // Trims whitespace, then returns "" for the common failure modes of small models.
-inline std::string CleanValue(const std::string &value) {
+inline std::string CleanValue(const std::string &value, bool allow_url = false) {
 	const char *whitespace = " \t\n\r\f\v";
 	const auto start = value.find_first_not_of(whitespace);
 	if (start == std::string::npos) {
@@ -31,19 +49,16 @@ inline std::string CleanValue(const std::string &value) {
 	const auto result = value.substr(start, value.find_last_not_of(whitespace) - start + 1);
 
 	const bool garbled = Utf8Length(result) > MAX_FIELD_VALUE_LENGTH ||
-	                     std::string("<{[/").find(result[0]) != std::string::npos || result.rfind("http://", 0) == 0 ||
-	                     result.rfind("https://", 0) == 0;
+	                     std::string("<{[/").find(result[0]) != std::string::npos ||
+	                     (!allow_url && (result.rfind("http://", 0) == 0 || result.rfind("https://", 0) == 0));
 	return garbled ? std::string() : result;
 }
 
 // DuckDB STRUCT field names are case-insensitive.
 inline bool HasDuplicateNames(const std::vector<std::string> &names) {
 	std::unordered_set<std::string> seen;
-	for (auto name : names) {
-		for (auto &c : name) {
-			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-		}
-		if (!seen.insert(name).second) {
+	for (const auto &name : names) {
+		if (!seen.insert(ToLower(name)).second) {
 			return true;
 		}
 	}

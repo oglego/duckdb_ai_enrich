@@ -78,10 +78,28 @@ Grammar-constrained decoding (a GBNF grammar built per-query from your schema) g
 - Caps each field value's length during generation, so a model can't ramble indefinitely into a field
 - Runs a sanity check on each generated value (rejects empty values, stray structural characters, URLs, path-like fragments)
 - Automatically retries a row once, at a higher sampling temperature, if any field fails that check — since a small model stuck in a bad deterministic decoding path can often escape it with a different sampling path
-- Reuses results for repeated inputs (cached per worker thread)
-- Falls back to `NULL` for a field that's still bad after the retry, rather than displaying wrong-but-plausible-looking data
+- Reuses results for repeated inputs within a query, so identical rows get identical answers
+- Returns `NULL` for a field that still fails the check after the retry. URLs are only accepted for fields whose name contains `url`, `website`, `homepage` or `link`
+
+These checks only catch badly formed values. The model is asked to guess every field, so a wrong but plausible answer passes.
 
 None of this can fix a model confidently stating an incorrect fact in a clean, well-formatted way — that's a genuine capability limit of small local models, not something a sanity filter can catch. Bigger/less-quantized models are more accurate; see below.
+
+## Settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ai_enrich_context_size` | `4096` | Tokens for prompt and output, per worker. Larger values use more memory. |
+| `ai_enrich_on_error` | `'null'` | If inference fails on a row (for example, it is too long), return `NULL` for it, or `'error'` to stop the query. |
+
+Failed rows are logged as warnings. DuckDB logging is off by default:
+
+```sql
+CALL enable_logging(level = 'warning');
+SELECT message FROM duckdb_logs WHERE message LIKE 'ai_enrich%';
+```
+
+A query can be cancelled between rows and between generated tokens, but not while the model is loading or reading a prompt.
 
 ## Performance & scaling
 
@@ -116,7 +134,7 @@ This is v1, scoped deliberately narrow:
 - **No `options` parameter** — no way to pass custom `instructions` or toggle rationale output yet.
 - **`AI_ENRICH_MODEL_PATH` is an env var**, not a proper extension setting.
 - **Single model path is process-wide** — the first model loaded via `AI_ENRICH_MODEL_PATH` is shared for the life of the process; there's no per-query model override.
-- **Inputs are limited by a 4,096-token context** (prompt and output); inference failures raise an error.
+- **Inputs are limited by the context size** (`ai_enrich_context_size`).
 - **Values are guesses** — the model is asked to fill every field, so verify anything that matters.
 - **Small local models can be confidently wrong** — no fact-checking or grounding exists yet to catch this class of error.
 
