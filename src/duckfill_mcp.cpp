@@ -14,10 +14,12 @@ static constexpr int TIMEOUT_SECONDS = 60;
 
 struct McpSearcher::Impl {
 	McpSource source;
+	agent_cpp::json base_arguments;
 	std::shared_ptr<agent_cpp::MCPClient> client;
 };
 
-McpSearcher::McpSearcher(McpSource source) : impl(new Impl()) {
+McpSearcher::McpSearcher(McpSource source) : impl(std::make_unique<Impl>()) {
+	impl->base_arguments = agent_cpp::json::parse(source.arguments);
 	impl->source = std::move(source);
 }
 
@@ -44,13 +46,14 @@ std::string McpSearcher::Search(const std::string &query) {
 				client->initialize("duckdb_duckfill");
 				impl->client = client;
 			}
-			auto arguments = agent_cpp::json::parse(impl->source.arguments);
+			auto arguments = impl->base_arguments;
 			arguments[impl->source.query_argument] = query;
 			auto result = impl->client->call_tool(impl->source.tool, arguments);
 			std::string text;
-			for (auto &item : result.content) {
+			for (const auto &item : result.content) {
 				if (item.type == "text" && !item.text.empty()) {
-					text += item.text + "\n";
+					text += item.text;
+					text += '\n';
 				}
 			}
 			if (result.is_error) {

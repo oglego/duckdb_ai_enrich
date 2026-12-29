@@ -24,8 +24,10 @@
 #include <algorithm>
 #include <cstdlib>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace duckdb {
 
@@ -56,17 +58,19 @@ static JsonDoc ReadJson(const string &json) {
 // Bind
 //===--------------------------------------------------------------------===//
 struct DuckfillBindData : public FunctionData {
-	DuckfillBindData(vector<string> field_names_p, string sources_json_p, vector<duckfill::McpSource> sources_p)
-	    : field_names(std::move(field_names_p)), sources_json(std::move(sources_json_p)),
-	      sources(std::move(sources_p)) {
+	DuckfillBindData(vector<string> field_names_p, vector<bool> allow_url_p, string sources_json_p,
+	                 vector<duckfill::McpSource> sources_p)
+	    : field_names(std::move(field_names_p)), allow_url(std::move(allow_url_p)),
+	      sources_json(std::move(sources_json_p)), sources(std::move(sources_p)) {
 	}
 
 	vector<string> field_names;
+	vector<bool> allow_url;
 	string sources_json;
 	vector<duckfill::McpSource> sources;
 
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<DuckfillBindData>(field_names, sources_json, sources);
+		return make_uniq<DuckfillBindData>(field_names, allow_url, sources_json, sources);
 	}
 
 	bool Equals(const FunctionData &other) const override {
@@ -126,12 +130,13 @@ static vector<duckfill::McpSource> ParseSources(const string &json) {
 		if (!yyjson_is_obj(config)) {
 			throw InvalidInputException("duckfill: an mcp source needs a 'config' object");
 		}
+		static const std::unordered_set<string> valid_keys = {"url", "tool", "query_argument", "arguments",
+		                                                      "max_query_chars"};
 		size_t key_index, key_max;
 		yyjson_val *key_value, *unused;
 		yyjson_obj_foreach(config, key_index, key_max, key_value, unused) {
 			const string key = yyjson_get_str(key_value);
-			if (key != "url" && key != "tool" && key != "query_argument" && key != "arguments" &&
-			    key != "max_query_chars") {
+			if (!valid_keys.count(key)) {
 				throw InvalidInputException("duckfill: unknown mcp config key '%s'", key);
 			}
 		}
@@ -175,20 +180,28 @@ static vector<duckfill::McpSource> ParseSources(const string &json) {
 	return sources;
 }
 
+static string EvalConstantString(ClientContext &context, Expression &expr, const char *name) {
+	if (!expr.IsFoldable()) {
+		throw BinderException("duckfill: '%s' must be a constant string", name);
+	}
+	auto value = ExpressionExecutor::EvaluateScalar(context, expr);
+	if (value.IsNull()) {
+		throw BinderException("duckfill: '%s' cannot be NULL", name);
+	}
+	return value.ToString();
+}
+
 // The STRUCT return type comes from the constant schema argument.
 static unique_ptr<FunctionData> DuckfillBind(ClientContext &context, ScalarFunction &bound_function,
                                              vector<unique_ptr<Expression>> &arguments) {
-	if (!arguments[1]->IsFoldable()) {
-		throw BinderException("duckfill: the 'schema' argument must be a constant string literal");
-	}
-	auto schema = ExpressionExecutor::EvaluateScalar(context, *arguments[1]);
-	if (schema.IsNull()) {
-		throw BinderException("duckfill: 'schema' cannot be NULL");
-	}
-	auto field_names = ParseSchema(schema.ToString());
+	auto field_names = ParseSchema(EvalConstantString(context, *arguments[1], "schema"));
 
+	vector<bool> allow_url;
+	allow_url.reserve(field_names.size());
 	child_list_t<LogicalType> children;
+	children.reserve(field_names.size());
 	for (auto &field : field_names) {
+		allow_url.push_back(duckfill::AllowsUrl(field));
 		children.emplace_back(field, LogicalType::VARCHAR);
 	}
 	bound_function.SetReturnType(LogicalType::STRUCT(std::move(children)));
@@ -196,17 +209,11 @@ static unique_ptr<FunctionData> DuckfillBind(ClientContext &context, ScalarFunct
 	string sources_json;
 	vector<duckfill::McpSource> sources;
 	if (arguments.size() > 2) {
-		if (!arguments[2]->IsFoldable()) {
-			throw BinderException("duckfill: 'knowledge_sources' must be a constant string");
-		}
-		auto value = ExpressionExecutor::EvaluateScalar(context, *arguments[2]);
-		if (value.IsNull()) {
-			throw BinderException("duckfill: 'knowledge_sources' cannot be NULL");
-		}
-		sources_json = value.ToString();
+		sources_json = EvalConstantString(context, *arguments[2], "knowledge_sources");
 		sources = ParseSources(sources_json);
 	}
-	return make_uniq<DuckfillBindData>(std::move(field_names), std::move(sources_json), std::move(sources));
+	return make_uniq<DuckfillBindData>(std::move(field_names), std::move(allow_url), std::move(sources_json),
+	                                   std::move(sources));
 }
 
 //===--------------------------------------------------------------------===//
@@ -285,7 +292,10 @@ struct DuckfillCache : public ClientContextState {
 		if (entries.size() >= MAX_CACHE_ENTRIES) {
 			entries.clear();
 		}
-		values = entries.emplace(key, values).first->second;
+		auto [it, inserted] = entries.emplace(key, values);
+		if (!inserted) {
+			values = it->second;
+		}
 	}
 
 	void QueryEnd() override {
@@ -315,17 +325,17 @@ static Value GetSetting(ClientContext &context, const char *name) {
 
 static unique_ptr<FunctionLocalState> DuckfillInitLocalState(ExpressionState &state, const BoundFunctionExpression &,
                                                              FunctionData *bind_data) {
-	auto &field_names = bind_data->Cast<DuckfillBindData>().field_names;
+	auto &context = state.GetContext();
+	auto &data = bind_data->Cast<DuckfillBindData>();
+	auto &field_names = data.field_names;
 
 	// Divide cores across DuckDB workers to avoid oversubscribing the host.
-	auto workers = MaxValue<int32_t>(1, TaskScheduler::GetScheduler(state.GetContext()).NumberOfThreads());
+	auto workers = MaxValue<int32_t>(1, TaskScheduler::GetScheduler(context).NumberOfThreads());
 	auto threads = MaxValue<int>(1, static_cast<int>(std::thread::hardware_concurrency()) / workers);
 
 	auto result = make_uniq<DuckfillLocalState>();
 	result->config.grammar = duckfill::BuildGrammar(field_names);
 	result->config.temp = 0.0F;
-	auto &context = state.GetContext();
-	auto &data = bind_data->Cast<DuckfillBindData>();
 	if (!data.sources.empty()) {
 		if (!GetSetting(context, ALLOW_MCP_SETTING).GetValue<bool>() ||
 		    !GetSetting(context, "enable_external_access").GetValue<bool>()) {
@@ -374,7 +384,8 @@ static void CheckInterrupt(ClientContext &context) {
 // Runs one agent turn. Returns one entry per field, "" where there is no usable value.
 // Throws IOException if inference itself fails.
 static vector<string> Generate(ClientContext &context, agent_cpp::Agent &agent, const string &content,
-                               const vector<string> &field_names) {
+                               const DuckfillBindData &data) {
+	const auto &field_names = data.field_names;
 	vector<string> values(field_names.size());
 
 	std::vector<common_chat_msg> messages(1);
@@ -401,8 +412,8 @@ static vector<string> Generate(ClientContext &context, agent_cpp::Agent &agent, 
 		if (!yyjson_is_str(value)) {
 			return vector<string>(field_names.size());
 		}
-		values[i] = duckfill::CleanValue(string(yyjson_get_str(value), yyjson_get_len(value)),
-		                                 duckfill::AllowsUrl(field_names[i]));
+		values[i] =
+		    duckfill::CleanValue(std::string_view(yyjson_get_str(value), yyjson_get_len(value)), data.allow_url[i]);
 	}
 	return values;
 }
@@ -414,7 +425,7 @@ static bool HasMissing(const vector<string> &values) {
 // Runs one attempt. A failure either stops the query or, with duckfill_on_error = 'null',
 // is logged and reported by returning false. Model loading errors always stop the query.
 static bool TryGenerate(ClientContext &context, DuckfillLocalState &local, unique_ptr<agent_cpp::Agent> &agent,
-                        float temperature, const string &content, const vector<string> &field_names,
+                        float temperature, const string &content, const DuckfillBindData &data,
                         vector<string> &values) {
 	if (!agent) {
 		auto config = local.config;
@@ -423,7 +434,7 @@ static bool TryGenerate(ClientContext &context, DuckfillLocalState &local, uniqu
 		CheckInterrupt(context);
 	}
 	try {
-		values = Generate(context, *agent, content, field_names);
+		values = Generate(context, *agent, content, data);
 		return true;
 	} catch (const IOException &e) {
 		// The context may be half-updated after a failure, so start a fresh one next time.
@@ -469,15 +480,15 @@ static bool Ground(ClientContext &context, DuckfillLocalState &local, const Duck
 // Rows with a rejected value get one sampled retry; values still rejected become NULL.
 // Returns false if no attempt succeeded.
 static bool Enrich(ClientContext &context, DuckfillLocalState &local, const string &content,
-                   const vector<string> &field_names, vector<string> &values) {
-	if (!TryGenerate(context, local, local.agent, 0.0F, content, field_names, values)) {
+                   const DuckfillBindData &data, vector<string> &values) {
+	if (!TryGenerate(context, local, local.agent, 0.0F, content, data, values)) {
 		return false;
 	}
 	if (!HasMissing(values)) {
 		return true;
 	}
 	vector<string> retry;
-	if (TryGenerate(context, local, local.retry_agent, RETRY_TEMPERATURE, content, field_names, retry)) {
+	if (TryGenerate(context, local, local.retry_agent, RETRY_TEMPERATURE, content, data, retry)) {
 		for (idx_t i = 0; i < values.size(); i++) {
 			if (values[i].empty()) {
 				values[i] = std::move(retry[i]);
@@ -487,38 +498,73 @@ static bool Enrich(ClientContext &context, DuckfillLocalState &local, const stri
 	return true;
 }
 
+static void WriteStructRow(vector<unique_ptr<Vector>> &children, idx_t row, const vector<string> &values) {
+	for (idx_t i = 0; i < values.size(); i++) {
+		if (values[i].empty()) {
+			FlatVector::SetNull(*children[i], row, true);
+		} else {
+			FlatVector::GetData<string_t>(*children[i])[row] = StringVector::AddString(*children[i], values[i]);
+		}
+	}
+}
+
 static void DuckfillFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &data = state.expr.Cast<BoundFunctionExpression>().bind_info->Cast<DuckfillBindData>();
-	auto &field_names = data.field_names;
 	auto &local = ExecuteFunctionState::GetFunctionState(state)->Cast<DuckfillLocalState>();
 	auto &context = state.GetContext();
 	auto cache = context.registered_state->GetOrCreate<DuckfillCache>("duckfill_cache");
 	auto &children = StructVector::GetEntries(result);
 
+	UnifiedVectorFormat content_data;
+	args.data[0].ToUnifiedFormat(args.size(), content_data);
+	auto strings = UnifiedVectorFormat::GetData<string_t>(content_data);
+	const bool is_constant = args.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR;
+
+	string key = local.cache_prefix;
+	vector<string> values;
+	auto resolve = [&](std::string_view text) -> bool {
+		key.resize(local.cache_prefix.size());
+		key.append(text.data(), text.size());
+		if (cache->Find(key, values)) {
+			return true;
+		}
+		string content(text);
+		string prompt = content;
+		// Empty content gets no search.
+		if ((!content.empty() && !Ground(context, local, data, content, prompt)) ||
+		    !Enrich(context, local, prompt, data, values)) {
+			return false;
+		}
+		cache->Store(key, values);
+		return true;
+	};
+
+	if (is_constant && args.size() > 0) {
+		CheckInterrupt(context);
+		auto idx = content_data.sel->get_index(0);
+		if (!content_data.validity.RowIsValid(idx) ||
+		    !resolve(std::string_view(strings[idx].GetData(), strings[idx].GetSize()))) {
+			for (idx_t row = 0; row < args.size(); row++) {
+				FlatVector::SetNull(result, row, true);
+			}
+			return;
+		}
+		for (idx_t row = 0; row < args.size(); row++) {
+			WriteStructRow(children, row, values);
+		}
+		return;
+	}
+
 	for (idx_t row = 0; row < args.size(); row++) {
 		CheckInterrupt(context);
-		auto content = args.GetValue(0, row);
-		if (content.IsNull()) {
+		auto idx = content_data.sel->get_index(row);
+		if (!content_data.validity.RowIsValid(idx) ||
+		    !resolve(std::string_view(strings[idx].GetData(), strings[idx].GetSize()))) {
+			// Failed rows are NULL, and are not cached.
 			FlatVector::SetNull(result, row, true);
 			continue;
 		}
-		auto text = content.ToString();
-		auto key = local.cache_prefix + text;
-		vector<string> values;
-		if (!cache->Find(key, values)) {
-			// Empty content gets no search.
-			string prompt = text;
-			if ((!text.empty() && !Ground(context, local, data, text, prompt)) ||
-			    !Enrich(context, local, prompt, field_names, values)) {
-				// Failed rows are NULL, and are not cached.
-				FlatVector::SetNull(result, row, true);
-				continue;
-			}
-			cache->Store(key, values);
-		}
-		for (idx_t i = 0; i < values.size(); i++) {
-			children[i]->SetValue(row, values[i].empty() ? Value(LogicalType::VARCHAR) : Value(values[i]));
-		}
+		WriteStructRow(children, row, values);
 	}
 }
 

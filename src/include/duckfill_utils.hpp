@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -14,7 +15,7 @@ namespace duckfill {
 // which was cut off can be told apart and rejected.
 static constexpr size_t MAX_FIELD_VALUE_LENGTH = 120;
 
-inline size_t Utf8Length(const std::string &value) {
+inline size_t Utf8Length(std::string_view value) {
 	size_t length = 0;
 	for (unsigned char c : value) {
 		length += (c & 0xC0) != 0x80;
@@ -31,43 +32,47 @@ inline std::string ToLower(std::string value) {
 
 // Whether a field's name says its value should be a URL. Matches whole words only,
 // split at punctuation, spaces and lower-to-upper case changes.
-inline bool AllowsUrl(const std::string &field_name) {
+inline bool AllowsUrl(std::string_view field_name) {
 	static const std::unordered_set<std::string> url_words = {"url",     "urls",     "link",     "links",
 	                                                          "website", "websites", "homepage", "websiteurl"};
 	std::string word;
-	bool previous_lower = false;
-	for (unsigned char c : field_name + " ") {
-		const bool boundary = !std::isalnum(c) || (previous_lower && std::isupper(c));
-		if (boundary) {
-			if (url_words.count(ToLower(word))) {
+	bool prev_lower = false;
+	auto flush = [&]() {
+		bool match = !word.empty() && url_words.count(word) != 0;
+		word.clear();
+		return match;
+	};
+	for (unsigned char c : field_name) {
+		if (!std::isalnum(c) || (prev_lower && std::isupper(c))) {
+			if (flush()) {
 				return true;
 			}
-			word.clear();
 		}
 		if (std::isalnum(c)) {
-			word += static_cast<char>(c);
+			word += static_cast<char>(std::tolower(c));
 		}
-		previous_lower = std::islower(c) != 0;
+		prev_lower = std::islower(c) != 0;
 	}
-	return false;
+	return flush();
 }
 
 // Trims whitespace, then returns "" for the common failure modes of small models.
-inline std::string CleanValue(const std::string &value, bool allow_url = false) {
+inline std::string CleanValue(std::string_view value, bool allow_url = false) {
 	// Checked before trimming, which could otherwise hide that the value was cut off.
 	if (Utf8Length(value) > MAX_FIELD_VALUE_LENGTH) {
-		return std::string();
+		return {};
 	}
-	const char *whitespace = " \t\n\r\f\v";
+	constexpr std::string_view whitespace = " \t\n\r\f\v";
 	const auto start = value.find_first_not_of(whitespace);
-	if (start == std::string::npos) {
-		return std::string();
+	if (start == std::string_view::npos) {
+		return {};
 	}
-	const auto result = value.substr(start, value.find_last_not_of(whitespace) - start + 1);
-
-	const bool garbled = std::string("<{[/").find(result[0]) != std::string::npos ||
-	                     (!allow_url && (result.rfind("http://", 0) == 0 || result.rfind("https://", 0) == 0));
-	return garbled ? std::string() : result;
+	const auto trimmed = value.substr(start, value.find_last_not_of(whitespace) - start + 1);
+	if (std::string_view("<{[/").find(trimmed[0]) != std::string_view::npos ||
+	    (!allow_url && (trimmed.rfind("http://", 0) == 0 || trimmed.rfind("https://", 0) == 0))) {
+		return {};
+	}
+	return std::string(trimmed);
 }
 
 // DuckDB STRUCT field names are case-insensitive.
@@ -82,22 +87,23 @@ inline bool HasDuplicateNames(const std::vector<std::string> &names) {
 }
 
 // The first max_chars code points, so a UTF-8 sequence is never split.
-inline std::string Truncate(const std::string &value, size_t max_chars) {
+inline std::string Truncate(std::string_view value, size_t max_chars) {
 	size_t chars = 0;
 	for (size_t i = 0; i < value.size(); i++) {
 		if ((static_cast<unsigned char>(value[i]) & 0xC0) != 0x80 && chars++ == max_chars) {
-			return value.substr(0, i);
+			return std::string(value.substr(0, i));
 		}
 	}
-	return value;
+	return std::string(value);
 }
 
 // Row content followed by the field names, as Databricks builds its search query.
-inline std::string BuildSearchQuery(const std::string &content, const std::vector<std::string> &field_names,
+inline std::string BuildSearchQuery(std::string_view content, const std::vector<std::string> &field_names,
                                     size_t max_chars) {
-	std::string query = content;
+	std::string query(content);
 	for (const auto &field : field_names) {
-		query += " " + field;
+		query.push_back(' ');
+		query.append(field);
 	}
 	return Truncate(query, max_chars);
 }
