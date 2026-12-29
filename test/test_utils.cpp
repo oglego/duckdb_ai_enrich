@@ -1,8 +1,8 @@
-#include "ai_enrich_utils.hpp"
+#include "duckfill_utils.hpp"
 #include <cstdlib>
 #include <iostream>
 
-using namespace ai_enrich;
+using namespace duckfill;
 
 // Unlike assert, stays active in release builds.
 #define CHECK(condition)                                                                                               \
@@ -44,5 +44,9 @@ int main() {
 	CHECK(Truncate("a\xC3\xA9z", 2) == "a\xC3\xA9");
 	CHECK(BuildSearchQuery("Acme", {"industry", "city"}, 400) == "Acme industry city");
 	CHECK(BuildSearchQuery("Acme", {"industry"}, 6) == "Acme i");
+	CHECK(Redact("bad key abcdefgh123", "https://x.io/mcp?key=abcdefgh123") == "bad key ***");
+	CHECK(Redact("no\ntool", "https://x.io/mcp") == "no tool");
+	CHECK(IsTransientError("tool reported an error: RESOURCE_EXHAUSTED"));
+	CHECK(!IsTransientError("JSON-RPC error -32602: unknown tool"));
 	std::cout << "ok\n";
 }

@@ -4,7 +4,7 @@
 
 namespace duckdb {
 
-class AiEnrichExtension : public Extension {
+class DuckfillExtension : public Extension {
 public:
 	void Load(ExtensionLoader &db) override;
 	std::string Name() override;

@@ -1,8 +1,8 @@
 #define DUCKDB_EXTENSION_MAIN
 
-#include "ai_enrich_extension.hpp"
-#include "ai_enrich_mcp.hpp"
-#include "ai_enrich_utils.hpp"
+#include "duckfill_extension.hpp"
+#include "duckfill_mcp.hpp"
+#include "duckfill_utils.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -32,9 +32,10 @@ namespace duckdb {
 using namespace duckdb_yyjson;
 
 // Setting names, and the bounds for the context window (prompt plus generated output).
-static constexpr const char *CONTEXT_SIZE_SETTING = "ai_enrich_context_size";
-static constexpr const char *ON_ERROR_SETTING = "ai_enrich_on_error";
-static constexpr const char *ALLOW_MCP_SETTING = "ai_enrich_allow_mcp";
+static constexpr const char *MODEL_PATH_SETTING = "duckfill_model_path";
+static constexpr const char *CONTEXT_SIZE_SETTING = "duckfill_context_size";
+static constexpr const char *ON_ERROR_SETTING = "duckfill_on_error";
+static constexpr const char *ALLOW_MCP_SETTING = "duckfill_allow_mcp";
 // Search text given to the model, per source, so results don't overflow the context.
 static constexpr size_t MAX_RESULT_CHARS = 2000;
 static constexpr int64_t DEFAULT_CONTEXT_SIZE = 4096;
@@ -54,22 +55,22 @@ static JsonDoc ReadJson(const string &json) {
 //===--------------------------------------------------------------------===//
 // Bind
 //===--------------------------------------------------------------------===//
-struct AIEnrichBindData : public FunctionData {
-	AIEnrichBindData(vector<string> field_names_p, string sources_json_p, vector<ai_enrich::McpSource> sources_p)
+struct DuckfillBindData : public FunctionData {
+	DuckfillBindData(vector<string> field_names_p, string sources_json_p, vector<duckfill::McpSource> sources_p)
 	    : field_names(std::move(field_names_p)), sources_json(std::move(sources_json_p)),
 	      sources(std::move(sources_p)) {
 	}
 
 	vector<string> field_names;
 	string sources_json;
-	vector<ai_enrich::McpSource> sources;
+	vector<duckfill::McpSource> sources;
 
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<AIEnrichBindData>(field_names, sources_json, sources);
+		return make_uniq<DuckfillBindData>(field_names, sources_json, sources);
 	}
 
 	bool Equals(const FunctionData &other) const override {
-		auto &that = other.Cast<AIEnrichBindData>();
+		auto &that = other.Cast<DuckfillBindData>();
 		return field_names == that.field_names && sources_json == that.sources_json;
 	}
 };
@@ -79,7 +80,7 @@ static vector<string> ParseSchema(const string &schema_json) {
 	auto doc = ReadJson(schema_json);
 	auto root = yyjson_doc_get_root(doc.get());
 	if (!yyjson_is_arr(root)) {
-		throw InvalidInputException("ai_enrich: schema must be a JSON array of field names");
+		throw InvalidInputException("duckfill: schema must be a JSON array of field names");
 	}
 
 	vector<string> fields;
@@ -87,64 +88,76 @@ static vector<string> ParseSchema(const string &schema_json) {
 	yyjson_val *value;
 	yyjson_arr_foreach(root, index, max, value) {
 		if (!yyjson_is_str(value) || yyjson_get_len(value) == 0) {
-			throw InvalidInputException("ai_enrich: schema fields must be non-empty strings");
+			throw InvalidInputException("duckfill: schema fields must be non-empty strings");
 		}
 		string field(yyjson_get_str(value), yyjson_get_len(value));
 		for (unsigned char c : field) {
 			if (c < 0x20 || c == 0x7f) {
-				throw InvalidInputException("ai_enrich: schema fields cannot contain control characters");
+				throw InvalidInputException("duckfill: schema fields cannot contain control characters");
 			}
 		}
 		fields.push_back(std::move(field));
 	}
 	if (fields.empty()) {
-		throw InvalidInputException("ai_enrich: schema array must contain at least one field name");
+		throw InvalidInputException("duckfill: schema array must contain at least one field name");
 	}
-	if (ai_enrich::HasDuplicateNames(fields)) {
-		throw InvalidInputException("ai_enrich: schema field names must be unique (case-insensitive)");
+	if (duckfill::HasDuplicateNames(fields)) {
+		throw InvalidInputException("duckfill: schema field names must be unique (case-insensitive)");
 	}
 	return fields;
 }
 
 // [{"type": "mcp", "config": {"url": ..., "tool": ..., ...}}]
-static vector<ai_enrich::McpSource> ParseSources(const string &json) {
+static vector<duckfill::McpSource> ParseSources(const string &json) {
 	auto doc = ReadJson(json);
 	auto root = yyjson_doc_get_root(doc.get());
 	if (!yyjson_is_arr(root)) {
-		throw InvalidInputException("ai_enrich: knowledge_sources must be a JSON array");
+		throw InvalidInputException("duckfill: knowledge_sources must be a JSON array");
 	}
-	vector<ai_enrich::McpSource> sources;
+	vector<duckfill::McpSource> sources;
 	size_t index, max;
 	yyjson_val *item;
 	yyjson_arr_foreach(root, index, max, item) {
 		auto type = yyjson_obj_get(item, "type");
 		if (!yyjson_is_str(type) || string(yyjson_get_str(type)) != "mcp") {
-			throw InvalidInputException("ai_enrich: only 'mcp' knowledge sources are supported");
+			throw InvalidInputException("duckfill: only 'mcp' knowledge sources are supported");
 		}
 		auto config = yyjson_obj_get(item, "config");
+		if (!yyjson_is_obj(config)) {
+			throw InvalidInputException("duckfill: an mcp source needs a 'config' object");
+		}
+		size_t key_index, key_max;
+		yyjson_val *key_value, *unused;
+		yyjson_obj_foreach(config, key_index, key_max, key_value, unused) {
+			const string key = yyjson_get_str(key_value);
+			if (key != "url" && key != "tool" && key != "query_argument" && key != "arguments" &&
+			    key != "max_query_chars") {
+				throw InvalidInputException("duckfill: unknown mcp config key '%s'", key);
+			}
+		}
 		auto read = [&](const char *key, string &target) {
 			auto value = yyjson_obj_get(config, key);
 			if (!value) {
 				return;
 			}
 			if (!yyjson_is_str(value) || yyjson_get_len(value) == 0) {
-				throw InvalidInputException("ai_enrich: '%s' must be a non-empty string", key);
+				throw InvalidInputException("duckfill: '%s' must be a non-empty string", key);
 			}
 			target = yyjson_get_str(value);
 		};
-		ai_enrich::McpSource source;
+		duckfill::McpSource source;
 		read("url", source.url);
 		read("tool", source.tool);
 		read("query_argument", source.query_argument);
 		if (source.url.empty() || source.tool.empty()) {
-			throw InvalidInputException("ai_enrich: an mcp source needs 'url' and 'tool' in its config");
+			throw InvalidInputException("duckfill: an mcp source needs 'url' and 'tool' in its config");
 		}
 		if (!StringUtil::StartsWith(source.url, "https://") && !StringUtil::StartsWith(source.url, "http://")) {
-			throw InvalidInputException("ai_enrich: an mcp 'url' must start with https:// or http://");
+			throw InvalidInputException("duckfill: an mcp 'url' must start with https:// or http://");
 		}
 		if (auto arguments = yyjson_obj_get(config, "arguments")) {
 			if (!yyjson_is_obj(arguments)) {
-				throw InvalidInputException("ai_enrich: 'arguments' must be a JSON object");
+				throw InvalidInputException("duckfill: 'arguments' must be a JSON object");
 			}
 			size_t length = 0;
 			auto text = yyjson_val_write(arguments, 0, &length);
@@ -153,7 +166,7 @@ static vector<ai_enrich::McpSource> ParseSources(const string &json) {
 		}
 		if (auto limit = yyjson_obj_get(config, "max_query_chars")) {
 			if (!yyjson_is_uint(limit) || yyjson_get_uint(limit) == 0) {
-				throw InvalidInputException("ai_enrich: 'max_query_chars' must be a positive integer");
+				throw InvalidInputException("duckfill: 'max_query_chars' must be a positive integer");
 			}
 			source.max_query_chars = yyjson_get_uint(limit);
 		}
@@ -163,14 +176,14 @@ static vector<ai_enrich::McpSource> ParseSources(const string &json) {
 }
 
 // The STRUCT return type comes from the constant schema argument.
-static unique_ptr<FunctionData> AIEnrichBind(ClientContext &context, ScalarFunction &bound_function,
+static unique_ptr<FunctionData> DuckfillBind(ClientContext &context, ScalarFunction &bound_function,
                                              vector<unique_ptr<Expression>> &arguments) {
 	if (!arguments[1]->IsFoldable()) {
-		throw BinderException("ai_enrich: the 'schema' argument must be a constant string literal");
+		throw BinderException("duckfill: the 'schema' argument must be a constant string literal");
 	}
 	auto schema = ExpressionExecutor::EvaluateScalar(context, *arguments[1]);
 	if (schema.IsNull()) {
-		throw BinderException("ai_enrich: 'schema' cannot be NULL");
+		throw BinderException("duckfill: 'schema' cannot be NULL");
 	}
 	auto field_names = ParseSchema(schema.ToString());
 
@@ -181,19 +194,19 @@ static unique_ptr<FunctionData> AIEnrichBind(ClientContext &context, ScalarFunct
 	bound_function.SetReturnType(LogicalType::STRUCT(std::move(children)));
 
 	string sources_json;
-	vector<ai_enrich::McpSource> sources;
+	vector<duckfill::McpSource> sources;
 	if (arguments.size() > 2) {
 		if (!arguments[2]->IsFoldable()) {
-			throw BinderException("ai_enrich: 'knowledge_sources' must be a constant string");
+			throw BinderException("duckfill: 'knowledge_sources' must be a constant string");
 		}
 		auto value = ExpressionExecutor::EvaluateScalar(context, *arguments[2]);
 		if (value.IsNull()) {
-			throw BinderException("ai_enrich: 'knowledge_sources' cannot be NULL");
+			throw BinderException("duckfill: 'knowledge_sources' cannot be NULL");
 		}
 		sources_json = value.ToString();
 		sources = ParseSources(sources_json);
 	}
-	return make_uniq<AIEnrichBindData>(std::move(field_names), std::move(sources_json), std::move(sources));
+	return make_uniq<DuckfillBindData>(std::move(field_names), std::move(sources_json), std::move(sources));
 }
 
 //===--------------------------------------------------------------------===//
@@ -210,45 +223,45 @@ static string BuildInstructions(const vector<string> &field_names) {
 //===--------------------------------------------------------------------===//
 // Model setup
 //===--------------------------------------------------------------------===//
-// Weights are loaded once per process and shared; each worker has its own context.
-// TODO: replace AI_ENRICH_MODEL_PATH with an extension setting.
-static std::shared_ptr<agent_cpp::ModelWeights> GetSharedModelWeights() {
+// Weights are loaded once per process for each path and shared; each worker has its own context.
+static std::shared_ptr<agent_cpp::ModelWeights> GetSharedModelWeights(const string &path) {
 	static std::mutex weights_mutex;
-	static std::shared_ptr<agent_cpp::ModelWeights> weights;
+	static std::unordered_map<string, std::shared_ptr<agent_cpp::ModelWeights>> loaded;
 
 	std::lock_guard<std::mutex> lock(weights_mutex);
-	if (weights) {
-		return weights;
+	auto entry = loaded.find(path);
+	if (entry != loaded.end()) {
+		return entry->second;
 	}
 
 	// Silence llama.cpp's process-wide diagnostic output.
 	llama_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
 
-	const char *path = std::getenv("AI_ENRICH_MODEL_PATH");
-	if (!path || !*path) {
-		throw InvalidInputException(
-		    "ai_enrich: no local model configured. Set the AI_ENRICH_MODEL_PATH environment variable to "
-		    "a local GGUF model file before calling ai_enrich.");
+	if (path.empty()) {
+		throw InvalidInputException("duckfill: no local model configured. SET duckfill_model_path to a GGUF "
+		                            "model file, or set the DUCKFILL_MODEL_PATH environment variable.");
 	}
 	try {
-		weights = agent_cpp::ModelWeights::create(path);
+		auto weights = agent_cpp::ModelWeights::create(path);
+		loaded.emplace(path, weights);
+		return weights;
 	} catch (const agent_cpp::ModelError &e) {
-		throw IOException("ai_enrich: failed to load model from '%s': %s", path, e.what());
+		throw IOException("duckfill: failed to load model from '%s': %s", path, e.what());
 	}
-	return weights;
 }
 
-static agent_cpp::Agent CreateAgent(const agent_cpp::ModelConfig &config, const string &instructions) {
+static agent_cpp::Agent CreateAgent(const string &model_path, const agent_cpp::ModelConfig &config,
+                                    const string &instructions) {
 	try {
-		auto model = agent_cpp::Model::create_with_weights(GetSharedModelWeights(), config);
+		auto model = agent_cpp::Model::create_with_weights(GetSharedModelWeights(model_path), config);
 		return agent_cpp::Agent(std::move(model), {}, {}, instructions);
 	} catch (const agent_cpp::ModelError &e) {
-		throw IOException("ai_enrich: failed to initialize model context: %s", e.what());
+		throw IOException("duckfill: failed to initialize model context: %s", e.what());
 	}
 }
 
 // Results shared by all workers of a query, so identical inputs get identical answers.
-struct AIEnrichCache : public ClientContextState {
+struct DuckfillCache : public ClientContextState {
 	std::mutex lock;
 	std::unordered_map<string, vector<string>> entries;
 
@@ -277,16 +290,17 @@ struct AIEnrichCache : public ClientContextState {
 	}
 };
 
-struct AIEnrichLocalState : public FunctionLocalState {
+struct DuckfillLocalState : public FunctionLocalState {
 	agent_cpp::ModelConfig config;
 	bool null_on_error = false;
+	string model_path;
 	// Everything besides the row content that affects the answer.
 	string cache_prefix;
 	string instructions;
 	// Created on first use: most queries never need the retry context.
 	unique_ptr<agent_cpp::Agent> agent;
 	unique_ptr<agent_cpp::Agent> retry_agent;
-	vector<unique_ptr<ai_enrich::McpSearcher>> searchers;
+	vector<unique_ptr<duckfill::McpSearcher>> searchers;
 };
 
 static Value GetSetting(ClientContext &context, const char *name) {
@@ -295,32 +309,39 @@ static Value GetSetting(ClientContext &context, const char *name) {
 	return value;
 }
 
-static unique_ptr<FunctionLocalState> AIEnrichInitLocalState(ExpressionState &state, const BoundFunctionExpression &,
+static unique_ptr<FunctionLocalState> DuckfillInitLocalState(ExpressionState &state, const BoundFunctionExpression &,
                                                              FunctionData *bind_data) {
-	auto &field_names = bind_data->Cast<AIEnrichBindData>().field_names;
+	auto &field_names = bind_data->Cast<DuckfillBindData>().field_names;
 
 	// Divide cores across DuckDB workers to avoid oversubscribing the host.
 	auto workers = MaxValue<int32_t>(1, TaskScheduler::GetScheduler(state.GetContext()).NumberOfThreads());
 	auto threads = MaxValue<int>(1, static_cast<int>(std::thread::hardware_concurrency()) / workers);
 
-	auto result = make_uniq<AIEnrichLocalState>();
-	result->config.grammar = ai_enrich::BuildGrammar(field_names);
+	auto result = make_uniq<DuckfillLocalState>();
+	result->config.grammar = duckfill::BuildGrammar(field_names);
 	result->config.temp = 0.0F;
 	auto &context = state.GetContext();
-	auto &data = bind_data->Cast<AIEnrichBindData>();
+	auto &data = bind_data->Cast<DuckfillBindData>();
 	if (!data.sources.empty()) {
 		if (!GetSetting(context, ALLOW_MCP_SETTING).GetValue<bool>() ||
 		    !GetSetting(context, "enable_external_access").GetValue<bool>()) {
-			throw PermissionException("ai_enrich: MCP sources send row content over the network. "
-			                          "SET ai_enrich_allow_mcp = true to allow it.");
+			throw PermissionException("duckfill: MCP sources send row content over the network. "
+			                          "SET duckfill_allow_mcp = true to allow it.");
 		}
 		for (auto &source : data.sources) {
-			result->searchers.push_back(make_uniq<ai_enrich::McpSearcher>(source));
+			result->searchers.push_back(make_uniq<duckfill::McpSearcher>(source));
 		}
 	}
 	result->config.n_ctx = static_cast<int>(GetSetting(context, CONTEXT_SIZE_SETTING).GetValue<int64_t>());
 	result->null_on_error = GetSetting(context, ON_ERROR_SETTING).ToString() == "null";
-	result->cache_prefix = std::to_string(result->config.n_ctx) + '\n';
+	result->model_path = GetSetting(context, MODEL_PATH_SETTING).ToString();
+	if (result->model_path.empty()) {
+		auto env = std::getenv("DUCKFILL_MODEL_PATH");
+		result->model_path = env ? env : "";
+	} else if (!GetSetting(context, "enable_external_access").GetValue<bool>()) {
+		throw PermissionException("duckfill: duckfill_model_path reads a file, and external access is disabled");
+	}
+	result->cache_prefix = result->model_path + '\n' + std::to_string(result->config.n_ctx) + '\n';
 	for (auto &field : field_names) {
 		// Field names can't contain control characters, so '\n' is an unambiguous separator.
 		result->cache_prefix += field + '\n';
@@ -363,7 +384,7 @@ static vector<string> Generate(ClientContext &context, agent_cpp::Agent &agent, 
 	} catch (const InterruptException &) {
 		throw;
 	} catch (const std::exception &e) {
-		throw IOException("ai_enrich: inference failed: %s", e.what());
+		throw IOException("duckfill: inference failed: %s", e.what());
 	}
 
 	auto doc = ReadJson(response);
@@ -376,8 +397,8 @@ static vector<string> Generate(ClientContext &context, agent_cpp::Agent &agent, 
 		if (!yyjson_is_str(value)) {
 			return vector<string>(field_names.size());
 		}
-		values[i] = ai_enrich::CleanValue(string(yyjson_get_str(value), yyjson_get_len(value)),
-		                                  ai_enrich::AllowsUrl(field_names[i]));
+		values[i] = duckfill::CleanValue(string(yyjson_get_str(value), yyjson_get_len(value)),
+		                                  duckfill::AllowsUrl(field_names[i]));
 	}
 	return values;
 }
@@ -386,15 +407,15 @@ static bool HasMissing(const vector<string> &values) {
 	return std::any_of(values.begin(), values.end(), [](const string &v) { return v.empty(); });
 }
 
-// Runs one attempt. A failure either stops the query or, with ai_enrich_on_error = 'null',
+// Runs one attempt. A failure either stops the query or, with duckfill_on_error = 'null',
 // is logged and reported by returning false. Model loading errors always stop the query.
-static bool TryGenerate(ClientContext &context, AIEnrichLocalState &local, unique_ptr<agent_cpp::Agent> &agent,
+static bool TryGenerate(ClientContext &context, DuckfillLocalState &local, unique_ptr<agent_cpp::Agent> &agent,
                         float temperature, const string &content, const vector<string> &field_names,
                         vector<string> &values) {
 	if (!agent) {
 		auto config = local.config;
 		config.temp = temperature;
-		agent = make_uniq<agent_cpp::Agent>(CreateAgent(config, local.instructions));
+		agent = make_uniq<agent_cpp::Agent>(CreateAgent(local.model_path, config, local.instructions));
 		CheckInterrupt(context);
 	}
 	try {
@@ -413,22 +434,22 @@ static bool TryGenerate(ClientContext &context, AIEnrichLocalState &local, uniqu
 
 // Appends each source's search results to the row. As in Databricks, a failure only
 // matters if no other source returned anything. Returns false if the row should be NULL.
-static bool Ground(ClientContext &context, AIEnrichLocalState &local, const AIEnrichBindData &data,
+static bool Ground(ClientContext &context, DuckfillLocalState &local, const DuckfillBindData &data,
                    const string &content, string &prompt) {
 	prompt = content;
 	string failure;
 	bool found = false;
 	for (idx_t i = 0; i < local.searchers.size(); i++) {
 		CheckInterrupt(context);
-		auto query = ai_enrich::BuildSearchQuery(content, data.field_names, data.sources[i].max_query_chars);
+		auto query = duckfill::BuildSearchQuery(content, data.field_names, data.sources[i].max_query_chars);
 		try {
 			auto text = local.searchers[i]->Search(query);
 			if (!text.empty()) {
-				prompt += "\n\nSearch results:\n" + ai_enrich::Truncate(text, MAX_RESULT_CHARS);
+				prompt += "\n\nSearch results:\n" + duckfill::Truncate(text, MAX_RESULT_CHARS);
 				found = true;
 			}
 		} catch (const std::runtime_error &e) {
-			failure = StringUtil::Format("ai_enrich: mcp tool '%s' failed: %s", data.sources[i].tool, e.what());
+			failure = StringUtil::Format("duckfill: mcp tool '%s' failed: %s", data.sources[i].tool, e.what());
 		}
 	}
 	if (found || failure.empty()) {
@@ -443,7 +464,7 @@ static bool Ground(ClientContext &context, AIEnrichLocalState &local, const AIEn
 
 // Rows with a rejected value get one sampled retry; values still rejected become NULL.
 // Returns false if no attempt succeeded.
-static bool Enrich(ClientContext &context, AIEnrichLocalState &local, const string &content,
+static bool Enrich(ClientContext &context, DuckfillLocalState &local, const string &content,
                    const vector<string> &field_names, vector<string> &values) {
 	if (!TryGenerate(context, local, local.agent, 0.0F, content, field_names, values)) {
 		return false;
@@ -462,12 +483,12 @@ static bool Enrich(ClientContext &context, AIEnrichLocalState &local, const stri
 	return true;
 }
 
-static void AIEnrichFun(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &data = state.expr.Cast<BoundFunctionExpression>().bind_info->Cast<AIEnrichBindData>();
+static void DuckfillFun(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &data = state.expr.Cast<BoundFunctionExpression>().bind_info->Cast<DuckfillBindData>();
 	auto &field_names = data.field_names;
-	auto &local = ExecuteFunctionState::GetFunctionState(state)->Cast<AIEnrichLocalState>();
+	auto &local = ExecuteFunctionState::GetFunctionState(state)->Cast<DuckfillLocalState>();
 	auto &context = state.GetContext();
-	auto cache = context.registered_state->GetOrCreate<AIEnrichCache>("ai_enrich_cache");
+	auto cache = context.registered_state->GetOrCreate<DuckfillCache>("duckfill_cache");
 	auto &children = StructVector::GetEntries(result);
 
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -517,38 +538,40 @@ static void CheckOnError(ClientContext &, SetScope, Value &value) {
 // Registration
 //===--------------------------------------------------------------------===//
 static void LoadInternal(ExtensionLoader &loader) {
-	ScalarFunctionSet set("ai_enrich");
+	ScalarFunctionSet set("duckfill");
 	for (idx_t arity = 2; arity <= 3; arity++) {
-		ScalarFunction ai_enrich("ai_enrich", vector<LogicalType>(arity, LogicalType::VARCHAR), LogicalTypeId::STRUCT,
-		                         AIEnrichFun, AIEnrichBind, /*bind_extended=*/nullptr, /*statistics=*/nullptr,
-		                         AIEnrichInitLocalState);
-		ai_enrich.null_handling = FunctionNullHandling::SPECIAL_HANDLING;
+		ScalarFunction duckfill("duckfill", vector<LogicalType>(arity, LogicalType::VARCHAR), LogicalTypeId::STRUCT,
+		                         DuckfillFun, DuckfillBind, /*bind_extended=*/nullptr, /*statistics=*/nullptr,
+		                         DuckfillInitLocalState);
+		duckfill.null_handling = FunctionNullHandling::SPECIAL_HANDLING;
 		// Sampled retries make results non-deterministic, and inference must not run during planning.
-		ai_enrich.SetVolatile();
-		set.AddFunction(ai_enrich);
+		duckfill.SetVolatile();
+		set.AddFunction(duckfill);
 	}
 	loader.RegisterFunction(set);
 
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
-	config.AddExtensionOption(ALLOW_MCP_SETTING, "ai_enrich: allow sending row content to MCP servers",
+	config.AddExtensionOption(ALLOW_MCP_SETTING, "duckfill: allow sending row content to MCP servers",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
-	config.AddExtensionOption(CONTEXT_SIZE_SETTING, "ai_enrich: context window in tokens, per worker",
+	config.AddExtensionOption(MODEL_PATH_SETTING, "duckfill: path to a GGUF model file", LogicalType::VARCHAR,
+	                          Value(""));
+	config.AddExtensionOption(CONTEXT_SIZE_SETTING, "duckfill: context window in tokens, per worker",
 	                          LogicalType::BIGINT, Value::BIGINT(DEFAULT_CONTEXT_SIZE), CheckContextSize);
-	config.AddExtensionOption(ON_ERROR_SETTING, "ai_enrich: 'null' or 'error' when inference fails on a row",
+	config.AddExtensionOption(ON_ERROR_SETTING, "duckfill: 'null' or 'error' when inference fails on a row",
 	                          LogicalType::VARCHAR, Value("error"), CheckOnError);
 }
 
-void AiEnrichExtension::Load(ExtensionLoader &loader) {
+void DuckfillExtension::Load(ExtensionLoader &loader) {
 	LoadInternal(loader);
 }
 
-std::string AiEnrichExtension::Name() {
-	return "ai_enrich";
+std::string DuckfillExtension::Name() {
+	return "duckfill";
 }
 
-std::string AiEnrichExtension::Version() const {
-#ifdef EXT_VERSION_AI_ENRICH
-	return EXT_VERSION_AI_ENRICH;
+std::string DuckfillExtension::Version() const {
+#ifdef EXT_VERSION_DUCKFILL
+	return EXT_VERSION_DUCKFILL;
 #else
 	return "";
 #endif
@@ -558,7 +581,7 @@ std::string AiEnrichExtension::Version() const {
 
 extern "C" {
 
-DUCKDB_CPP_EXTENSION_ENTRY(ai_enrich, loader) {
+DUCKDB_CPP_EXTENSION_ENTRY(duckfill, loader) {
 	duckdb::LoadInternal(loader);
 }
 }

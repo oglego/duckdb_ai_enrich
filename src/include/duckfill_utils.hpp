@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace ai_enrich {
+namespace duckfill {
 
 // Longest accepted value in code points. The grammar allows one more, so that a value
 // which was cut off can be told apart and rejected.
@@ -102,6 +102,40 @@ inline std::string BuildSearchQuery(const std::string &content, const std::vecto
 	return Truncate(query, max_chars);
 }
 
+// Makes a server's error message safe to show: hides long parts of the URL (where API keys
+// go) if the server echoed them, drops control characters and limits the length.
+inline std::string Redact(std::string message, const std::string &url) {
+	const auto scheme = url.find("://");
+	size_t start = scheme == std::string::npos ? 0 : scheme + 3;
+	while (start < url.size()) {
+		size_t end = url.find_first_of("/?&=#@:", start);
+		end = end == std::string::npos ? url.size() : end;
+		if (end - start >= 8) {
+			const auto secret = url.substr(start, end - start);
+			for (size_t at = message.find(secret); at != std::string::npos; at = message.find(secret, at + 3)) {
+				message.replace(at, secret.size(), "***");
+			}
+		}
+		start = end + 1;
+	}
+	for (auto &c : message) {
+		if (static_cast<unsigned char>(c) < 0x20) {
+			c = ' ';
+		}
+	}
+	return Truncate(message, 200);
+}
+
+inline bool IsTransientError(const std::string &reason) {
+	for (auto marker : {"HTTP error: 429", "HTTP error: 500", "HTTP error: 502", "HTTP error: 503", "HTTP error: 504",
+	                    "RESOURCE_EXHAUSTED", "RATE_LIMIT_EXCEEDED"}) {
+		if (reason.find(marker) != std::string::npos) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // A flat JSON object with the fields in schema order.
 inline std::string BuildGrammar(const std::vector<std::string> &field_names) {
 	std::string grammar = R"(root ::= "{" ws)";
@@ -136,4 +170,4 @@ ws ::= | " " | "\n" [ \t]{0,20}
 	return grammar;
 }
 
-} // namespace ai_enrich
+} // namespace duckfill

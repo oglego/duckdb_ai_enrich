@@ -5,7 +5,7 @@
 #include <memory>
 #include <string>
 
-namespace ai_enrich {
+namespace duckfill {
 
 struct McpSource {
 	std::string url;
@@ -31,4 +31,4 @@ private:
 	std::unique_ptr<Impl> impl;
 };
 
-} // namespace ai_enrich
+} // namespace duckfill
