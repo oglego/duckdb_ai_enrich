@@ -244,6 +244,10 @@ static std::shared_ptr<agent_cpp::ModelWeights> GetSharedModelWeights(const stri
 	try {
 		auto weights = agent_cpp::ModelWeights::create(path);
 		loaded.emplace(path, weights);
+		// ggml-metal asserts if weights are still allocated when its static device is destroyed.
+		// That device exists by now, so a handler registered here runs before its destructor.
+		static const int registered = std::atexit([] { loaded.clear(); });
+		(void)registered;
 		return weights;
 	} catch (const agent_cpp::ModelError &e) {
 		throw IOException("duckfill: failed to load model from '%s': %s", path, e.what());
