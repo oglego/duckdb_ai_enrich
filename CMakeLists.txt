@@ -19,7 +19,7 @@ include(FetchContent)
 # Skip agent.cpp's optional extras.
 set(AGENT_CPP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(AGENT_CPP_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(AGENT_CPP_BUILD_MCP OFF CACHE BOOL "" FORCE)
+set(AGENT_CPP_BUILD_MCP ON CACHE BOOL "" FORCE)
 set(AGENT_CPP_BUILD_OAUTH OFF CACHE BOOL "" FORCE)
 set(AGENT_CPP_BUNDLED_LLAMA ON CACHE BOOL "" FORCE)
 
@@ -31,13 +31,13 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(agent_cpp)
 
-set(EXTENSION_SOURCES src/ai_enrich_extension.cpp)
+set(EXTENSION_SOURCES src/ai_enrich_extension.cpp src/ai_enrich_mcp.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
 
-target_link_libraries(${EXTENSION_NAME} agent-cpp::agent)
-target_link_libraries(${LOADABLE_EXTENSION_NAME} agent-cpp::agent)
+target_link_libraries(${EXTENSION_NAME} agent-cpp::agent agent-cpp::mcp_client)
+target_link_libraries(${LOADABLE_EXTENSION_NAME} agent-cpp::agent agent-cpp::mcp_client)
 target_include_directories(${EXTENSION_NAME} PRIVATE duckdb/third_party/yyjson/include)
 target_include_directories(${LOADABLE_EXTENSION_NAME} PRIVATE duckdb/third_party/yyjson/include)
 

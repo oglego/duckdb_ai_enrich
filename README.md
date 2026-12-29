@@ -4,7 +4,7 @@
 
 A DuckDB extension that brings local, LLM-powered per-row data enrichment to SQL — no API keys, no cloud calls, no data leaving your machine. Powered by [agent.cpp](https://github.com/mozilla-ai/agent.cpp) and [llama.cpp](https://github.com/ggml-org/llama.cpp) running a GGUF model of your choice.
 
-It implements `ai_enrich`, a scalar function in the spirit of Databricks' [`ai_enrich`](https://docs.databricks.com/) — given a row of content and a schema of fields to fill in, it runs a local model to generate those fields, grammar-constrained to valid structured output.
+It implements `ai_enrich`, a scalar function in the spirit of Databricks' [`ai_enrich`](https://docs.databricks.com/aws/en/sql/language-manual/functions/ai_enrich) — given a row of content and a schema of fields to fill in, it runs a local model to generate those fields, grammar-constrained to valid structured output.
 
 ```sql
 memory D LOAD ai_enrich;
@@ -84,6 +84,21 @@ Grammar-constrained decoding (a GBNF grammar built per-query from your schema) g
 These checks only catch badly formed values. The model is asked to guess every field, so a wrong but plausible answer passes.
 
 None of this can fix a model confidently stating an incorrect fact in a clean, well-formatted way — that's a genuine capability limit of small local models, not something a sanity filter can catch. Bigger/less-quantized models are more accurate; see below.
+
+## Grounding with MCP (experimental)
+
+Pass a third argument to search an MCP server (Streamable HTTP) once per row and give the results to the model. **This sends row content and field names to that server**, so it is off by default.
+
+```sql
+SET ai_enrich_allow_mcp = true;
+SELECT ai_enrich(
+    company_name,
+    '["industry","headquarters_city"]',
+    '[{"type":"mcp","config":{"url":"https://mcp.exa.ai/mcp","tool":"web_search_exa"}}]'
+) FROM companies;
+```
+
+`config` takes `url`, `tool`, and optionally `query_argument`, `arguments` and `max_query_chars`. Custom HTTP headers (such as bearer tokens) are not supported yet. A key placed in the URL will appear in your SQL, query history and logs. Building now requires OpenSSL.
 
 ## Settings
 

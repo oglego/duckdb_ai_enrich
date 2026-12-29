@@ -81,6 +81,27 @@ inline bool HasDuplicateNames(const std::vector<std::string> &names) {
 	return false;
 }
 
+// The first max_chars code points, so a UTF-8 sequence is never split.
+inline std::string Truncate(const std::string &value, size_t max_chars) {
+	size_t chars = 0;
+	for (size_t i = 0; i < value.size(); i++) {
+		if ((static_cast<unsigned char>(value[i]) & 0xC0) != 0x80 && chars++ == max_chars) {
+			return value.substr(0, i);
+		}
+	}
+	return value;
+}
+
+// Row content followed by the field names, as Databricks builds its search query.
+inline std::string BuildSearchQuery(const std::string &content, const std::vector<std::string> &field_names,
+                                    size_t max_chars) {
+	std::string query = content;
+	for (const auto &field : field_names) {
+		query += " " + field;
+	}
+	return Truncate(query, max_chars);
+}
+
 // A flat JSON object with the fields in schema order.
 inline std::string BuildGrammar(const std::vector<std::string> &field_names) {
 	std::string grammar = R"(root ::= "{" ws)";

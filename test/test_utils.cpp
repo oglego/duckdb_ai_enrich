@@ -40,5 +40,9 @@ int main() {
 	// A value that reached the grammar's limit was cut off, even if trimming would shorten it.
 	CHECK(CleanValue(std::string(120, 'a') + " ").empty());
 	CHECK(BuildGrammar({"a"}).find("{0,121}") != std::string::npos);
+	CHECK(Truncate("abc", 5) == "abc");
+	CHECK(Truncate("a\xC3\xA9z", 2) == "a\xC3\xA9");
+	CHECK(BuildSearchQuery("Acme", {"industry", "city"}, 400) == "Acme industry city");
+	CHECK(BuildSearchQuery("Acme", {"industry"}, 6) == "Acme i");
 	std::cout << "ok\n";
 }
