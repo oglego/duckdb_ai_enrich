@@ -402,7 +402,7 @@ static vector<string> Generate(ClientContext &context, agent_cpp::Agent &agent, 
 			return vector<string>(field_names.size());
 		}
 		values[i] = duckfill::CleanValue(string(yyjson_get_str(value), yyjson_get_len(value)),
-		                                  duckfill::AllowsUrl(field_names[i]));
+		                                 duckfill::AllowsUrl(field_names[i]));
 	}
 	return values;
 }
@@ -545,8 +545,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	ScalarFunctionSet set("duckfill");
 	for (idx_t arity = 2; arity <= 3; arity++) {
 		ScalarFunction duckfill("duckfill", vector<LogicalType>(arity, LogicalType::VARCHAR), LogicalTypeId::STRUCT,
-		                         DuckfillFun, DuckfillBind, /*bind_extended=*/nullptr, /*statistics=*/nullptr,
-		                         DuckfillInitLocalState);
+		                        DuckfillFun, DuckfillBind, /*bind_extended=*/nullptr, /*statistics=*/nullptr,
+		                        DuckfillInitLocalState);
 		duckfill.null_handling = FunctionNullHandling::SPECIAL_HANDLING;
 		// Sampled retries make results non-deterministic, and inference must not run during planning.
 		duckfill.SetVolatile();

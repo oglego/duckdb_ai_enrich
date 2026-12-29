@@ -28,8 +28,8 @@ You'll need a GGUF model file. Anything llama.cpp supports works; for `duckfill`
 ### 2. Build
 
 ```sh
-git clone --recurse-submodules https://github.com/oglego/duckdb_ai_enrich
-cd duckdb_ai_enrich
+git clone --recurse-submodules https://github.com/oglego/duckfill
+cd duckfill
 GEN=ninja make
 ```
 
@@ -99,7 +99,7 @@ SELECT duckfill(
 `config` takes `url`, `tool`, and optionally `query_argument` (default `query`), `arguments` and `max_query_chars` (default 400). Other keys are rejected.
 
 - The search query is the row content followed by the field names. Up to 2,000 characters of each source's results are given to the model.
-- Rate limits and server errors are retried up to three times. If every source that was tried fails and none returns results, the row is an error (or `NULL`, see `duckfill_on_error`).
+- Rate limits and server errors are retried up to three times. If any source fails and none returns results, the row is an error (or `NULL`, see `duckfill_on_error`).
 - Search results are untrusted text. The model is told not to follow instructions in them, but that is no guarantee.
 - Custom HTTP headers such as bearer tokens are not supported. A key placed in the URL appears in your SQL, query history and logs.
 
